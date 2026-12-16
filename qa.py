@@ -257,7 +257,7 @@ def running_pid(starting=False):
 
 
 def current_brightness():
-    # Match Session.common even on first launch with no saved slider value.
+    # Match Session.strength even on first launch with no saved slider value.
     settings = plistlib.loads(subprocess.check_output(["defaults", "export", "jp.shinaps.Kage", "-"]))
     strength = settings.get("strength", 15)
     return 100 - min(70, max(0, strength if isinstance(strength, int) else 15))

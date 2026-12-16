@@ -45,13 +45,12 @@ final class Kage: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.toolTip = "Kage"
         popover.delegate = self
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: MenuView(session: session))
-        observation = session.$state.sink { [weak self] state in
-            let symbol = state == .running ? "circle.lefthalf.filled" : "circle.dashed"
+        observation = session.$count.sink { [weak self] count in
+            let symbol = count > 0 ? "circle.lefthalf.filled" : "circle.dashed"
             self?.item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Kage")
         }
-        if CGPreflightScreenCaptureAccess() { session.start() }
-        else { toggle() }
+        session.toggle()
+        if session.failures > 0 { toggle() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -63,6 +62,9 @@ final class Kage: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = item.button else { return }
         if popover.isShown { popover.performClose(nil) }
         else {
+            if popover.contentViewController == nil {
+                popover.contentViewController = NSHostingController(rootView: MenuView(session: session))
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
@@ -84,70 +86,40 @@ final class Kage: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        session.pause()
+        if session.running { session.toggle() }
         DisplaySpace.closeAll()
     }
 }
 
 private struct MenuView: View {
     @ObservedObject var session: Session
-    private var label: String {
-        switch session.state {
-        case .ready: "白い紙面などのまぶしさを抑えます。"
-        case .starting: session.screens == 0 ? "画面の取得を準備中…" : "\(session.screens)台で動作中。残りを準備中…"
-        case .running: "\(session.screens)台の画面を個別に自動判定中"
-        case .paused: "一時停止中 · 画面の取得も停止"
-        case .denied: "画面収録の許可が必要です"
-        case .failed: "補正を開始できませんでした"
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("Kage", systemImage: "circle.lefthalf.filled").font(.title2.bold())
                 Spacer()
-                if session.active {
-                    Button("一時停止") { session.pause() }
-                }
+                Button(session.running ? "一時停止" : "再開") { session.toggle() }
             }
-            Text(label).font(.headline)
-            if session.state == .denied || session.state == .ready {
-                Text("明るい場所を探すため、画面収録の許可を使います。映像はこのMac内で処理し、保存・送信しません。音声は取得しません。")
-                if session.state == .denied {
-                    Button("システム設定を開く") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    Text("Kage を許可し、必要に応じて開き直してください。").foregroundStyle(.secondary)
-                }
+            Text("画面収録なし").font(.headline)
+            if session.running && session.strength == 0 {
+                Text("明るさ100％のため補正を停止中")
+            } else if session.running {
+                Text(session.count == 0 ? "この環境では補正を開始できませんでした。" :
+                    "\(session.count)台のディスプレイで自動調光中")
+            } else {
+                Text("一時停止中")
             }
             if session.failures > 0 {
-                Text("補正できない画面があります。一時停止してから再開してください。")
-            }
-            if !session.active {
-                Button {
-                    session.start()
-                } label: {
-                    Text(session.state == .ready ? "許可して始める" : session.state == .paused ? "再開" : "再試行")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.large).buttonStyle(.borderedProminent)
+                Text("補正できない画面があるため、再試行してください。")
+                Button("再試行") { session.sync() }
             }
             Divider()
-            BrightnessSlider(title: "共通の明るさ", strength: $session.common)
-            Text("明るい面が画面の10％以上になると、その画面全体を補正します。8％未満で補正を解除します。")
+            BrightnessSlider(title: "共通の明るさ", strength: $session.strength)
+            Text("100％で元の明るさに戻ります。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
-            HStack {
-                Text("100%で元の明るさ。動作中は画面を取得します。").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("終了") { NSApp.terminate(nil) }.buttonStyle(.plain)
-            }
+            Button("終了") { NSApp.terminate(nil) }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(20)
-        .frame(width: 322)
+        .padding(18).frame(width: 320).fixedSize(horizontal: false, vertical: true)
     }
 }
