@@ -68,9 +68,11 @@ import AppKit
         }
         try verifyPanels()
         if CommandLine.arguments.contains("--check-only") { return }
-        // A large page selects the inexpensive full-display path. Exercise
-        // the compositor on dark and mixed desktops separately.
+        #if FOCUS_PACE
+        let mixed = false
+        #else
         let mixed = CommandLine.arguments.contains("--mixed")
+        #endif
         let sheets = screens.map { screen -> (NSPanel, NSView, NSView, NSView) in
             let window = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
@@ -104,6 +106,36 @@ import AppKit
             window.orderFrontRegardless()
             return (window, page, ink, indicator)
         }
+        // Keep the presentation probe out of power measurements. The
+        // continuously animated Metal patch itself changes idle behaviour.
+        #if FOCUS_PACE
+        let board = sheets[0].0.contentView!
+        board.wantsLayer = true
+        guard let layer = board.layer, let meter = PresentationClock(parent: layer) else { throw LoadError.inactive }
+        sheets[1].1.isHidden = true
+        let start = CACurrentMediaTime()
+        var checked = -1
+        while true {
+            let t = CACurrentMediaTime() - start
+            if t >= 12 { break }
+            if Int(t) > checked {
+                try verifyPanels()
+                checked = Int(t)
+            }
+            if t >= 4 && sheets[1].1.isHidden { sheets[1].1.isHidden = false }
+            for (_, page, ink, _) in sheets where !page.isHidden {
+                if t < 8 {
+                    ink.setFrameOrigin(CGPoint(x: 72, y: 40 + 35 * sin(t * 8)))
+                } else {
+                    page.setFrameOrigin(CGPoint(x: 140 + 720 * (1 - cos((t - 8) * 3)), y: 160))
+                }
+            }
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let times = try await meter.finish().map { $0 - Int(start * 1000) }
+        try verifyPanels()
+        print(String(decoding: try JSONEncoder().encode(times), as: UTF8.self))
+        #else
         let start = ProcessInfo.processInfo.systemUptime
         print("ready")
         fflush(nil)
@@ -141,6 +173,7 @@ import AppKit
             }
             try await Task.sleep(for: .milliseconds(16))
         }
+        #endif
         for (window, _, _, _) in sheets { window.orderOut(nil) }
     }
     enum LoadError: Error { case requiresTwo4KDisplays, inactive, unexpectedKage }

@@ -8,6 +8,29 @@ import qa
 
 
 class ProbeVerdict(unittest.TestCase):
+    def test_focus_pace_checks_every_phase_and_rejects_partial_runs(self):
+        timeline = [i * 1000 // 60 for i in range(720)]
+        self.assertTrue(qa.analyze_focus_pace(timeline)[1])
+        startup = [timeline[0]] + timeline
+        _, passed, raw = qa.analyze_focus_pace(startup)
+        self.assertTrue(passed)
+        self.assertEqual(raw, startup)
+        slow = [t for t in range(0, 12000, 17) for _ in range(2)]
+        self.assertFalse(qa.analyze_focus_pace(slow)[1])
+        jitter = timeline.copy()
+        jitter[100] += 2
+        metrics, passed, _ = qa.analyze_focus_pace(jitter)
+        self.assertEqual(metrics["single_fps"], 60)
+        self.assertEqual(metrics["single_max_ms"], 18)
+        self.assertFalse(passed)
+        for phase in range(3):
+            for offset in [36, 90, 233]:
+                i = phase * 240 + offset
+                self.assertFalse(qa.analyze_focus_pace(timeline[:i] + timeline[i+1:])[1])
+        for partial in [[], timeline[40:], timeline[:-10], timeline[:30] + timeline]:
+            with self.assertRaises(ValueError):
+                qa.analyze_focus_pace(partial)
+
     def test_burst_requires_fast_reversals_and_complete_presentations(self):
         phases = [0]
         for i in range(25):

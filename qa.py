@@ -35,13 +35,13 @@ def digest(files):
     return h.hexdigest()
 
 
-def build(name, paths, signed=False):
+def build(name, paths, signed=False, *, flags=()):
     exe = OUT / name
     key = OUT / (name + ".key")
-    signature = digest(paths + ["qa.py"]) + output("xcodebuild", "-version")
+    signature = json.dumps([signed, flags]) + digest(paths + ["qa.py"]) + output("xcodebuild", "-version")
     if not exe.exists() or not key.exists() or key.read_text() != signature:
         subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-parse-as-library",
-                        "-O", "-whole-module-optimization", *paths, "-o", exe], check=True)
+                        "-O", "-whole-module-optimization", *flags, *paths, "-o", exe], check=True)
         if signed:
             subprocess.run(["codesign", "--force", "--sign", SIGNER, "--timestamp=none",
                             "--options", "runtime", exe], check=True)
@@ -464,10 +464,35 @@ def summarize_load(samples, running, *, mixed=False):
     return metrics, ok, samples
 
 
+def analyze_focus_pace(times):
+    # Compare like-for-like steady motion, separately from recording.
+    # Include intervals straddling either boundary to catch long stalls.
+    if (not times or times[0] >= 600 or times[-1] < 11900
+            or any(b < a for a, b in zip(times, times[1:]))):
+        raise ValueError("incomplete Metal presentation timeline")
+    # Multiple drawables can report one display time at startup. Count
+    # that instant only once, retaining every callback in the raw record.
+    presented = list(dict.fromkeys(times))
+    metrics = {}
+    passed = True
+    for index, phase in enumerate(("single", "dual", "move")):
+        start = index * 4000 + 600
+        end = start + 3300
+        count = sum(start <= t < end for t in presented)
+        gaps = [b - a for a, b in zip(presented, presented[1:]) if b > start and a < end]
+        metrics[phase + "_fps"] = round(count / 3.3, 2)
+        metrics[phase + "_max_ms"] = max(gaps)
+        # The baseline reports stalls over 1.5 refresh periods separately.
+        # Passing requires 60 Hz for 3.3 s, with millisecond rounding only.
+        metrics[phase + "_stalls"] = sum(g > 25 for g in gaps)
+        passed &= count >= 198 and max(gaps) <= 17
+    return metrics, passed, times
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="dual",
-                        choices=["switch", "appearance", "pace", "burst", "dual", "threshold", "perf", "pair", "cycle", "trial"])
+                        choices=["focus-pace", "switch", "appearance", "pace", "burst", "dual", "threshold", "perf", "pair", "cycle", "trial"])
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--mixed", action="store_true", help="measure dark, mixed and small surfaces")
     parser.add_argument("--load", action="store_true", help="include dual-screen load in cycle")
@@ -492,14 +517,20 @@ def run(args):
         previous = OUT / (name + ".json")
         started = time.monotonic()
         binary = None
-        if mode in ("switch", "appearance", "pace", "burst", "dual", "threshold", "perf"):
+        if mode in ("focus-pace", "switch", "appearance", "pace", "burst", "dual", "threshold", "perf"):
             pid, binary = installed(app, brightness=brightness)
             _, area, focus = current_settings(app)
-            if mode != "perf" and focus:
+            if mode not in ("perf", "focus-pace") and focus:
                 raise ValueError("uniform display probes require page focus to be off")
-            if mode != "perf" and area != 10:
+            if mode not in ("perf", "focus-pace") and area != 10:
                 raise ValueError("display probes require a 10% bright area threshold")
-            if mode == "perf":
+            if mode == "focus-pace":
+                if not focus or brightness != 50 or area != 5:
+                    raise ValueError("focus-pace requires page focus, brightness 50% and area 5%")
+                exe = build("FocusPace", ["Benchmarks/Load.swift", "Benchmarks/PresentationClock.swift"],
+                            True, flags=("-D", "FOCUS_PACE"))
+                metrics, ok, samples = analyze_focus_pace(json.loads(output(exe, pid, timeout=30)))
+            elif mode == "perf":
                 metrics, ok, samples = performance(pid, mixed=args.mixed)
             elif mode in ("dual", "threshold"):
                 exe = build("DualProbe", ["Benchmarks/DualProbe.swift"], True)
@@ -540,7 +571,7 @@ def run(args):
 
     passed = True
     brightness = current_brightness()
-    if args.mode not in ("perf", "pair", "pace", "burst", "appearance"):
+    if args.mode not in ("focus-pace", "perf", "pair", "pace", "burst", "appearance"):
         reference(brightness)
     with trial(brightness=brightness) if args.mode == "trial" else contextlib.nullcontext(APP) as app:
         for _ in range(args.repeat):
