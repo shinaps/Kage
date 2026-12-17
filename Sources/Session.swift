@@ -2,15 +2,22 @@ import AppKit
 
 @MainActor
 final class Session: NSObject, ObservableObject {
-    @Published var strength = min(100 - BrightnessSlider.minimumBrightness,
-                                  max(0, UserDefaults.standard.object(forKey: "strength") as? Int ?? 15)) {
+    private let defaults: UserDefaults
+    @Published var strength: Int {
         didSet {
             guard strength != oldValue else { return }
-            UserDefaults.standard.set(strength, forKey: "strength")
+            defaults.set(strength, forKey: "strength")
             // At original brightness even a transparent shader still
             // invalidates the entire display on every moving frame.
             if strength == 0 || oldValue == 0 { sync() }
             else { for shade in shades.values { shade.setStrength(strength) } }
+        }
+    }
+    @Published var threshold: AreaThreshold {
+        didSet {
+            guard threshold != oldValue else { return }
+            defaults.set(threshold.percent, forKey: "brightAreaPercent")
+            for shade in shades.values { shade.setThreshold(threshold) }
         }
     }
     @Published private(set) var running = false
@@ -19,7 +26,12 @@ final class Session: NSObject, ObservableObject {
     private var shades = [CGDirectDisplayID: Shade]()
     private var sleeping = false
 
-    override init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let savedStrength = defaults.string(forKey: "strength").flatMap(Int.init) ?? 15
+        strength = min(100 - BrightnessSlider.minimumBrightness, max(0, savedStrength))
+        let savedArea = defaults.string(forKey: "brightAreaPercent").flatMap(Int.init)
+        threshold = savedArea.map(AreaThreshold.init) ?? .standard
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(sync),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -49,7 +61,7 @@ final class Session: NSObject, ObservableObject {
                 }
                 existing.close()
             }
-            next[id] = Shade(screen: screen, strength: strength)
+            next[id] = Shade(screen: screen, strength: strength, threshold: threshold)
         }
         for shade in shades.values { shade.close() }
         shades = next

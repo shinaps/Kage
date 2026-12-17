@@ -192,6 +192,27 @@ class LoadVerdict(unittest.TestCase):
             with patch.object(qa.subprocess, "check_output", return_value=qa.plistlib.dumps(settings)):
                 self.assertEqual(qa.current_brightness(), expected)
 
+    def test_numeric_preferences_and_trial_override(self):
+        for strength, area, expected in [("60", "10", (40, 10)), ("0", "100", (100, 95)),
+                                         ("bad", "x", (85, 10)), (70, 2, (30, 5))]:
+            with patch.object(qa, "preferences", return_value={"strength": strength, "brightAreaPercent": area}):
+                self.assertEqual(qa.current_settings(), expected)
+                self.assertEqual(qa.current_settings(Path("trial/Kage.app")), (expected[0], 10))
+
+    def test_performance_delta_requires_same_threshold(self):
+        args = qa.argparse.Namespace(mode="perf", mixed=True, repeat=1)
+        settings = {"strength": 60}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(qa, "OUT", Path(tmp)), \
+             patch.object(qa, "preferences", return_value=settings), \
+             patch.object(qa, "installed", return_value=("123", "same")), \
+             patch.object(qa, "performance", return_value=({"cpu": 1}, True, [])), \
+             patch("builtins.print") as log:
+            for area, comparable in [(10, False), (5, False), (5, True)]:
+                settings["brightAreaPercent"] = area
+                log.reset_mock()
+                self.assertEqual(qa.run(args), 0)
+                self.assertEqual(any(c.args[0] == "delta" for c in log.call_args_list), comparable)
+
     def test_comparable_power(self):
         on, ok, _ = qa.summarize_load(self.rows, True)
         self.assertTrue(ok)

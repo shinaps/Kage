@@ -8,13 +8,18 @@ final class Shade: NSObject, CALayerDelegate {
     let frame: CGRect
     private let panel: NSPanel
     private let backdrop: CALayer
-    private let enter: [NSObject]
-    private let hold: [NSObject]
+    private struct Gates {
+        let threshold: AreaThreshold
+        let enter: [NSObject]
+        let hold: [NSObject]
+    }
+    private let makeGates: (AreaThreshold) -> Gates?
+    private var gates: Gates
     private let makeAmount: (Int) -> NSObject?
     private var amount: NSObject
     private var active = false
 
-    init?(screen: NSScreen, strength: Int) {
+    init?(screen: NSScreen, strength: Int, threshold: AreaThreshold) {
         guard let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
               let factory = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
         let layer = type.init()
@@ -45,11 +50,8 @@ final class Shade: NSObject, CALayerDelegate {
             f.setValue(premultiplied, forKey: "inputPremultipliedValues")
             return f
         }
-        // Alpha encodes the bright fraction at each sample. Convert it to
-        // gray before averaging. Scale the votes so 8% and 10% land in
-        // separate bins of the compositor's 1/64 luma signal on these 4K panels.
+        // Turn each bright sample into a gray vote before averaging.
         let white: [Float] = [0, 0, 0, 0, 1]
-        let vote: [Float] = [0.895, 0, 0, 0, 0]
         let luma: [Float] = [0.21, 0.71, 0.08, 0, -0.657]
         func tint(_ threshold: Float) -> NSObject? {
             matrix([Float](repeating: 0, count: 15) + [1000, 0, 0, 0, -1000 * threshold])
@@ -61,9 +63,7 @@ final class Shade: NSObject, CALayerDelegate {
                    premultiplied: true)
         }
         guard let paper = matrix(white + white + white + luma.map { $0 * 75 }),
-              let gray = matrix(vote + vote + vote + white, premultiplied: true),
               let average = filter("averageColor"),
-              let on = tint(0.084), let keep = tint(0.069),
               let initial = intensity(strength),
               let spread = filter("gaussianBlur", requiring: ["inputRadius", "inputNormalizeEdges"]) else { return nil }
         // averageColor alone leaves stale pixels outside a damaged rectangle.
@@ -72,10 +72,19 @@ final class Shade: NSObject, CALayerDelegate {
         let bounds = screen.frame
         spread.setValue(Float(0.5 * max(bounds.width, bounds.height)), forKey: "inputRadius")
         spread.setValue(true, forKey: "inputNormalizeEdges")
+        func gates(for threshold: AreaThreshold) -> Gates? {
+            let vote: [Float] = [AreaThreshold.vote, 0, 0, 0, threshold.offset]
+            guard let gray = matrix(vote + vote + vote + white, premultiplied: true),
+                  let on = tint(threshold.cutoff(active: false)),
+                  let keep = tint(threshold.cutoff(active: true)) else { return nil }
+            return Gates(threshold: threshold, enter: [paper, gray, average, on, spread],
+                         hold: [paper, gray, average, keep, spread])
+        }
+        guard let first = gates(for: threshold) else { return nil }
         makeAmount = intensity
         amount = initial
-        enter = [paper, gray, average, on, spread]
-        hold = [paper, gray, average, keep, spread]
+        makeGates = gates(for:)
+        self.gates = first
         frame = bounds
         backdrop = layer
         panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -112,7 +121,7 @@ final class Shade: NSObject, CALayerDelegate {
         layer.setValue(UUID().uuidString, forKey: "groupName")
         layer.setValue(true, forKey: "usesGlobalGroupNamespace")
         layer.setValue(true, forKey: "reducesCaptureBitDepth")
-        layer.filters = enter + [initial]
+        layer.filters = first.enter + [initial]
         layer.delegate = self
         layer.setValue(true, forKey: "tracksLuma")
         layer.setValue(true, forKey: "allowsFilteredLuma")
@@ -128,16 +137,20 @@ final class Shade: NSObject, CALayerDelegate {
         panel.orderFrontRegardless()
     }
 
-    static func shouldHold(luma: Double, active: Bool) -> Bool {
-        guard luma.isFinite else { return active }
-        return luma >= (active ? 5.0 / 64 : 6.0 / 64)
+    // Changing the start percentage is an explicit new decision. Keeping
+    // the old hold threshold would leave the display dim in the new band.
+    func setThreshold(_ threshold: AreaThreshold) {
+        guard let next = makeGates(threshold) else { return }
+        gates = next
+        active = false
+        applyFilters()
     }
 
-    // The signal may lag several refreshes. It only selects which threshold
-    // to retain in the 8–10% band. Actual drawing uses the current composition.
+    // Delayed notifications only select the hysteresis band. The current
+    // composition still determines whether to draw the shade this frame.
     @objc func backdropLayer(_ layer: CALayer, didChangeLuma value: Double) {
         guard layer === backdrop else { return }
-        let next = Self.shouldHold(luma: value, active: active)
+        let next = gates.threshold.shouldHold(luma: value, active: active)
         guard next != active else { return }
         active = next
         applyFilters()
@@ -152,7 +165,7 @@ final class Shade: NSObject, CALayerDelegate {
     private func applyFilters() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        backdrop.filters = (active ? hold : enter) + [amount]
+        backdrop.filters = (active ? gates.hold : gates.enter) + [amount]
         CATransaction.commit()
     }
 

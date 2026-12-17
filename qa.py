@@ -256,20 +256,43 @@ def running_pid(starting=False):
             time.sleep(0.08)
 
 
+def preferences():
+    return plistlib.loads(subprocess.check_output(["defaults", "export", "jp.shinaps.Kage", "-"]))
+
+
+def current_settings(app=APP):
+    settings = preferences()
+
+    def percent(key, default, low, high):
+        # Session reads numeric defaults and launch arguments as decimal strings.
+        raw = str(settings.get(key, default))
+        if not re.fullmatch(r"[+-]?[0-9]{1,19}", raw):
+            return default
+        value = int(raw)
+        if not -sys.maxsize - 1 <= value <= sys.maxsize:
+            return default
+        return min(high, max(low, value))
+
+    brightness = 100 - percent("strength", 15, 0, 70)
+    # Only the trial process overrides the saved area on launch.
+    area = percent("brightAreaPercent", 10, 5, 95) if app == APP else 10
+    return brightness, area
+
+
 def current_brightness():
-    # Match Session.strength even on first launch with no saved slider value.
-    settings = plistlib.loads(subprocess.check_output(["defaults", "export", "jp.shinaps.Kage", "-"]))
-    strength = settings.get("strength", 15)
-    return 100 - min(70, max(0, strength if isinstance(strength, int) else 15))
+    return current_settings()[0]
 
 
-def installed(app=APP, *, starting=False, brightness=40):
+def installed(app=APP, *, starting=False, brightness=40, area=None):
     pid = running_pid(starting)
     path = app / "Contents/MacOS/Kage"
     if not pid.isdecimal() or output("ps", "-p", pid, "-o", "comm=") != str(path):
         raise ValueError(f"expected one running Kage at {app}")
     verify(app)
-    if current_brightness() != brightness:
+    actual_brightness, actual_area = current_settings(app)
+    if area is not None and actual_area != area:
+        raise ValueError("bright area threshold changed during capture")
+    if actual_brightness != brightness:
         raise ValueError(f"test requires {brightness}% brightness throughout")
     return pid, digest([path])
 
@@ -325,7 +348,8 @@ def trial(*, baseline=False, brightness=40):
             if pending:
                 interrupt(pending[0], None)
             if not baseline:
-                candidate = subprocess.Popen([app / "Contents/MacOS/Kage"])
+                # These fixtures straddle 10%. Override only the trial process.
+                candidate = subprocess.Popen([app / "Contents/MacOS/Kage", "-brightAreaPercent", "10"])
             for sig in interruptions:
                 signal.signal(sig, interrupt)
             if pending:
@@ -460,6 +484,9 @@ def run(args):
         binary = None
         if mode in ("switch", "appearance", "pace", "burst", "dual", "threshold", "perf"):
             pid, binary = installed(app, brightness=brightness)
+            area = current_settings(app)[1]
+            if mode != "perf" and area != 10:
+                raise ValueError("display probes require a 10% bright area threshold")
             if mode == "perf":
                 metrics, ok, samples = performance(pid, mixed=args.mixed)
             elif mode in ("dual", "threshold"):
@@ -476,19 +503,21 @@ def run(args):
                     metrics, ok, samples = measure_pace(exe, pid, burst=mode == "burst")
                 else:
                     metrics, ok, samples = analyze_switch(json.loads(output(exe, timeout=20)), brightness)
-            if installed(app, brightness=brightness) != (pid, binary):
+            if installed(app, brightness=brightness, area=area) != (pid, binary):
                 raise ValueError("Kage changed during capture")
         else:
             raise ValueError(mode)
         record = dict(mode=mode, source=source, binary=binary, suite=suite,
                       seconds=round(time.monotonic()-started, 3), metrics=metrics, passed=ok, samples=samples)
         record["brightness"] = brightness
+        record["brightAreaPercent"] = area
         if mode == "perf":
             record["mixed"] = args.mixed
         print("PASS" if ok else "FAIL", mode, (binary or source)[:10], record["seconds"], "s", metrics)
         if previous.exists():
             old = json.loads(previous.read_text())
-            if old["suite"] == suite and old.get("brightness") == record.get("brightness"):
+            if (old["suite"] == suite and old.get("brightness") == brightness
+                    and old.get("brightAreaPercent") == area):
                 print("delta", {k: round(v-old["metrics"][k], 3) for k,v in metrics.items()
                                 if v is not None and old["metrics"].get(k) is not None and v != old["metrics"][k]})
         data = json.dumps(record, indent=2) + "\n"

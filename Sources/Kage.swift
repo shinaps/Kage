@@ -114,7 +114,8 @@ private struct MenuView: View {
                 Button("再試行") { session.sync() }
             }
             Divider()
-            BrightnessSlider(title: "共通の明るさ", strength: $session.strength)
+            AreaSlider(threshold: $session.threshold)
+            BrightnessSlider(title: "補正中の明るさ", strength: $session.strength)
             Text("100％で元の明るさに戻ります。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
