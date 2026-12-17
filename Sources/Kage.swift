@@ -65,7 +65,15 @@ final class Kage: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if popover.contentViewController == nil {
                 popover.contentViewController = NSHostingController(rootView: MenuView(session: session))
             }
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            // AppKit otherwise positions a 320 pt placeholder before
+            // SwiftUI lays out the taller settings view over the menu bar.
+            if let controller = popover.contentViewController {
+                popover.contentSize = controller.view.fittingSize
+            }
+            // Keep the arrow clear of the bottom of the clickable status item.
+            let anchor = button.bounds.divided(atDistance: button.bounds.height / 2,
+                                               from: button.isFlipped ? .maxYEdge : .minYEdge).slice
+            popover.show(relativeTo: anchor, of: button, preferredEdge: .minY)
         }
     }
 
