@@ -186,20 +186,27 @@ class LoadVerdict(unittest.TestCase):
         self.rows = [[t, t / 200, 61, t / 4, 77, 123 + 2.25 * t]
                      for t in (i / 4 for i in range(80))]
 
-    def test_default_and_saved_brightness(self):
+    @patch.object(qa, "supports_focus", return_value=True)
+    def test_default_and_saved_brightness(self, _supports_focus):
         for settings, expected in [({}, 85), ({"strength": 60}, 40), ({"strength": 0}, 100),
                                    ({"strength": 78}, 30)]:
             with patch.object(qa.subprocess, "check_output", return_value=qa.plistlib.dumps(settings)):
                 self.assertEqual(qa.current_brightness(), expected)
 
-    def test_numeric_preferences_and_trial_override(self):
+    @patch.object(qa, "supports_focus", return_value=True)
+    def test_numeric_preferences_and_trial_override(self, supports_focus):
         for strength, area, expected in [("60", "10", (40, 10)), ("0", "100", (100, 95)),
                                          ("bad", "x", (85, 10)), (70, 2, (30, 5))]:
             with patch.object(qa, "preferences", return_value={"strength": strength, "brightAreaPercent": area}):
-                self.assertEqual(qa.current_settings(), expected)
-                self.assertEqual(qa.current_settings(Path("trial/Kage.app")), (expected[0], 10))
+                self.assertEqual(qa.current_settings(), (*expected, True))
+                self.assertEqual(qa.current_settings(Path("trial/Kage.app")), (expected[0], 10, False))
 
-    def test_performance_delta_requires_same_threshold(self):
+        supports_focus.return_value = False
+        with patch.object(qa, "preferences", return_value={"focusEnabled": True}):
+            self.assertEqual(qa.current_settings(), (85, 10, False))
+
+    @patch.object(qa, "supports_focus", return_value=True)
+    def test_performance_delta_requires_same_area_and_focus(self, _supports_focus):
         args = qa.argparse.Namespace(mode="perf", mixed=True, repeat=1)
         settings = {"strength": 60}
         with tempfile.TemporaryDirectory() as tmp, patch.object(qa, "OUT", Path(tmp)), \
@@ -207,7 +214,9 @@ class LoadVerdict(unittest.TestCase):
              patch.object(qa, "installed", return_value=("123", "same")), \
              patch.object(qa, "performance", return_value=({"cpu": 1}, True, [])), \
              patch("builtins.print") as log:
-            for area, comparable in [(10, False), (5, False), (5, True)]:
+            for area, focus, comparable in [(10, True, False), (5, True, False), (5, True, True),
+                                            (5, False, False), (5, False, True)]:
+                settings["focusEnabled"] = focus
                 settings["brightAreaPercent"] = area
                 log.reset_mock()
                 self.assertEqual(qa.run(args), 0)

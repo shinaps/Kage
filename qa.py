@@ -260,6 +260,12 @@ def preferences():
     return plistlib.loads(subprocess.check_output(["defaults", "export", "jp.shinaps.Kage", "-"]))
 
 
+def supports_focus(app):
+    # Comparison runs can still use the installed full-display-only build.
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        return int(plistlib.load(stream)["CFBundleVersion"]) >= 47
+
+
 def current_settings(app=APP):
     settings = preferences()
 
@@ -274,22 +280,25 @@ def current_settings(app=APP):
         return min(high, max(low, value))
 
     brightness = 100 - percent("strength", 15, 0, 70)
-    # Only the trial process overrides the saved area on launch.
+    # Trial arguments pin the area and keep the full display uniform.
     area = percent("brightAreaPercent", 10, 5, 95) if app == APP else 10
-    return brightness, area
+    focus = app == APP and supports_focus(app) and bool(settings.get("focusEnabled", True))
+    return brightness, area, focus
 
 
 def current_brightness():
     return current_settings()[0]
 
 
-def installed(app=APP, *, starting=False, brightness=40, area=None):
+def installed(app=APP, *, starting=False, brightness=40, area=None, focus=None):
     pid = running_pid(starting)
     path = app / "Contents/MacOS/Kage"
     if not pid.isdecimal() or output("ps", "-p", pid, "-o", "comm=") != str(path):
         raise ValueError(f"expected one running Kage at {app}")
     verify(app)
-    actual_brightness, actual_area = current_settings(app)
+    actual_brightness, actual_area, actual_focus = current_settings(app)
+    if focus is not None and actual_focus != focus:
+        raise ValueError("page focus changed during capture")
     if area is not None and actual_area != area:
         raise ValueError("bright area threshold changed during capture")
     if actual_brightness != brightness:
@@ -348,8 +357,9 @@ def trial(*, baseline=False, brightness=40):
             if pending:
                 interrupt(pending[0], None)
             if not baseline:
-                # These fixtures straddle 10%. Override only the trial process.
-                candidate = subprocess.Popen([app / "Contents/MacOS/Kage", "-brightAreaPercent", "10"])
+                # These fixtures expect a uniform tint at 10%. Override only the trial process.
+                candidate = subprocess.Popen([app / "Contents/MacOS/Kage", "-brightAreaPercent", "10",
+                                              "-focusEnabled", "NO"])
             for sig in interruptions:
                 signal.signal(sig, interrupt)
             if pending:
@@ -484,7 +494,9 @@ def run(args):
         binary = None
         if mode in ("switch", "appearance", "pace", "burst", "dual", "threshold", "perf"):
             pid, binary = installed(app, brightness=brightness)
-            area = current_settings(app)[1]
+            _, area, focus = current_settings(app)
+            if mode != "perf" and focus:
+                raise ValueError("uniform display probes require page focus to be off")
             if mode != "perf" and area != 10:
                 raise ValueError("display probes require a 10% bright area threshold")
             if mode == "perf":
@@ -503,7 +515,7 @@ def run(args):
                     metrics, ok, samples = measure_pace(exe, pid, burst=mode == "burst")
                 else:
                     metrics, ok, samples = analyze_switch(json.loads(output(exe, timeout=20)), brightness)
-            if installed(app, brightness=brightness, area=area) != (pid, binary):
+            if installed(app, brightness=brightness, area=area, focus=focus) != (pid, binary):
                 raise ValueError("Kage changed during capture")
         else:
             raise ValueError(mode)
@@ -511,13 +523,14 @@ def run(args):
                       seconds=round(time.monotonic()-started, 3), metrics=metrics, passed=ok, samples=samples)
         record["brightness"] = brightness
         record["brightAreaPercent"] = area
+        record["focusEnabled"] = focus
         if mode == "perf":
             record["mixed"] = args.mixed
         print("PASS" if ok else "FAIL", mode, (binary or source)[:10], record["seconds"], "s", metrics)
         if previous.exists():
             old = json.loads(previous.read_text())
             if (old["suite"] == suite and old.get("brightness") == brightness
-                    and old.get("brightAreaPercent") == area):
+                    and old.get("brightAreaPercent") == area and old.get("focusEnabled") == focus):
                 print("delta", {k: round(v-old["metrics"][k], 3) for k,v in metrics.items()
                                 if v is not None and old["metrics"].get(k) is not None and v != old["metrics"][k]})
         data = json.dumps(record, indent=2) + "\n"
@@ -541,7 +554,8 @@ def run(args):
                     continue
                 with trial(baseline=True, brightness=brightness):
                     off, _, raw = performance(None, mixed=args.mixed)
-                if installed(brightness=brightness)[1] != on["binary"]:
+                if installed(brightness=brightness, area=on["brightAreaPercent"],
+                             focus=on["focusEnabled"])[1] != on["binary"]:
                     raise ValueError("installed Kage changed during comparison")
                 change = {k: round(on["metrics"][k] - v, 3) for k, v in off.items()
                           if v is not None and on["metrics"][k] is not None}

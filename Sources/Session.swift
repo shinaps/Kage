@@ -3,6 +3,13 @@ import AppKit
 @MainActor
 final class Session: NSObject, ObservableObject {
     private let defaults: UserDefaults
+    @Published var focusEnabled: Bool {
+        didSet {
+            guard focusEnabled != oldValue else { return }
+            defaults.set(focusEnabled, forKey: "focusEnabled")
+            for shade in shades.values { shade.setFocus(focusEnabled) }
+        }
+    }
     @Published var strength: Int {
         didSet {
             guard strength != oldValue else { return }
@@ -28,6 +35,7 @@ final class Session: NSObject, ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        focusEnabled = defaults.object(forKey: "focusEnabled") == nil || defaults.bool(forKey: "focusEnabled")
         let savedStrength = defaults.string(forKey: "strength").flatMap(Int.init) ?? 15
         strength = min(100 - BrightnessSlider.minimumBrightness, max(0, savedStrength))
         let savedArea = defaults.string(forKey: "brightAreaPercent").flatMap(Int.init)
@@ -62,6 +70,7 @@ final class Session: NSObject, ObservableObject {
                 existing.close()
             }
             next[id] = Shade(screen: screen, strength: strength, threshold: threshold)
+            next[id]?.setFocus(focusEnabled)
         }
         for shade in shades.values { shade.close() }
         shades = next

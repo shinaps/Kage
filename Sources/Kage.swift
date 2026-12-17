@@ -114,6 +114,10 @@ private struct MenuView: View {
                 Button("再試行") { session.sync() }
             }
             Divider()
+            Toggle("白いページに絞る", isOn: $session.focusEnabled)
+                .toggleStyle(.switch)
+            Text("全体を暗くしたあと、ページの周りを徐々に元の明るさに戻します。")
+                .font(.caption).foregroundStyle(.secondary)
             AreaSlider(threshold: $session.threshold)
             BrightnessSlider(title: "補正中の明るさ", strength: $session.strength)
             Text("100％で元の明るさに戻ります。")

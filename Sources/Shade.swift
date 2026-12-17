@@ -18,6 +18,9 @@ final class Shade: NSObject, CALayerDelegate {
     private let makeAmount: (Int) -> NSObject?
     private var amount: NSObject
     private var active = false
+    private let makeFocus: () -> RectFocus?
+    private var focus: RectFocus?
+    private var focusEnabled = false
 
     init?(screen: NSScreen, strength: Int, threshold: AreaThreshold) {
         guard let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
@@ -89,6 +92,56 @@ final class Shade: NSObject, CALayerDelegate {
         backdrop = layer
         panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
+        let localBounds = CGRect(origin: .zero, size: bounds.size)
+        // Separate groups keep the probes from sampling one another.
+        func configure(_ tile: CALayer, scale: Double, track: Bool, filters: [NSObject]) {
+            tile.frame = localBounds
+            tile.setValue(true, forKey: "windowServerAware")
+            tile.setValue(scale, forKey: "scale")
+            tile.setValue(UUID().uuidString, forKey: "groupName")
+            tile.setValue(true, forKey: "usesGlobalGroupNamespace")
+            tile.setValue(true, forKey: "reducesCaptureBitDepth")
+            tile.filters = filters
+            if track {
+                tile.setValue(true, forKey: "tracksLuma")
+                tile.setValue(true, forKey: "allowsFilteredLuma")
+                tile.setValue(0.016, forKey: "lumaUpdateRate")
+            }
+        }
+        func probe(_ filters: [NSObject], scale: Double = 0.0625, track: Bool = false) -> CALayer {
+            let tile = type.init()
+            configure(tile, scale: scale, track: track, filters: filters)
+            return tile
+        }
+        // Keep the full tint if local refinement cannot be set up.
+        makeFocus = {
+            let weight: [Float] = [AreaThreshold.vote, 0, 0, 0, 0]
+            guard let gray = matrix(weight + weight + weight + white, premultiplied: true),
+                let clear = matrix([Float](repeating: 0, count: 20), premultiplied: true)
+            else { return nil }
+            let sensors = (0..<4).map { _ in
+                probe([paper, gray, average, clear], track: true)
+            }
+            // Moving pages can outrun the box. Protect new white areas
+            // during tracking, intersecting two scales to spare small controls.
+            // The mask selects a single tint even where the regions overlap.
+            @MainActor func safety(_ radius: Float, _ cutoff: Float, _ scale: Double) -> CALayer? {
+                guard let blur = filter("gaussianBlur", requiring: ["inputRadius", "inputNormalizeEdges"]),
+                    let limit = matrix(
+                        [Float](repeating: 0, count: 15) + [
+                            40, 0, 0, 0, 0.5 - 40 * cutoff * AreaThreshold.vote,
+                        ])
+                else { return nil }
+                blur.setValue(radius, forKey: "inputRadius")
+                blur.setValue(true, forKey: "inputNormalizeEdges")
+                return probe([paper, gray, blur, limit], scale: scale)
+            }
+            // The wide pass rejects isolated buttons. The narrow pass
+            // keeps that wider footprint from shading adjacent dark text.
+            guard let broad = safety(52, 0.16, 0.0625), let fine = safety(7, 0.12, 0.125) else { return nil }
+            broad.mask = fine
+            return RectFocus(bounds: localBounds, sensors: sensors, guardLayer: broad)
+        }
         super.init()
         guard panel.responds(to: NSSelectorFromString("_setShouldAutoFlattenLayerTree:")),
               panel.responds(to: NSSelectorFromString("setCanHostLayersInWindowServer:")) else { return nil }
@@ -115,17 +168,8 @@ final class Shade: NSObject, CALayerDelegate {
         view.layer = root
         view.wantsLayer = true
         panel.contentView = view
-        layer.frame = view.bounds
-        layer.setValue(true, forKey: "windowServerAware")
-        layer.setValue(0.0625, forKey: "scale")
-        layer.setValue(UUID().uuidString, forKey: "groupName")
-        layer.setValue(true, forKey: "usesGlobalGroupNamespace")
-        layer.setValue(true, forKey: "reducesCaptureBitDepth")
-        layer.filters = first.enter + [initial]
         layer.delegate = self
-        layer.setValue(true, forKey: "tracksLuma")
-        layer.setValue(true, forKey: "allowsFilteredLuma")
-        layer.setValue(0.016, forKey: "lumaUpdateRate")
+        configure(layer, scale: 0.0625, track: true, filters: first.enter + [initial])
         root.addSublayer(layer)
         // Keep the macOS 27 initialization order tested on both displays.
         // Re-enable hosting after disabling flattening so the compositor
@@ -137,22 +181,43 @@ final class Shade: NSObject, CALayerDelegate {
         panel.orderFrontRegardless()
     }
 
+    func setFocus(_ enabled: Bool) {
+        guard enabled != focusEnabled else { return }
+        focusEnabled = enabled
+        updateFocus()
+    }
+
+    private func updateFocus() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        focus?.stop()
+        if focusEnabled && active {
+            if focus == nil { focus = makeFocus() }
+            focus?.start(on: backdrop)
+        } else if !focusEnabled {
+            focus = nil
+        }
+        CATransaction.commit()
+    }
+
     // Changing the start percentage is an explicit new decision. Keeping
     // the old hold threshold would leave the display dim in the new band.
     func setThreshold(_ threshold: AreaThreshold) {
         guard let next = makeGates(threshold) else { return }
         gates = next
         active = false
+        updateFocus()
         applyFilters()
     }
 
-    // Delayed notifications only select the hysteresis band. The current
+    // Notifications drive hysteresis and optional refinement. The current
     // composition still determines whether to draw the shade this frame.
     @objc func backdropLayer(_ layer: CALayer, didChangeLuma value: Double) {
         guard layer === backdrop else { return }
         let next = gates.threshold.shouldHold(luma: value, active: active)
         guard next != active else { return }
         active = next
+        updateFocus()
         applyFilters()
     }
 
@@ -170,6 +235,7 @@ final class Shade: NSObject, CALayerDelegate {
     }
 
     func close() {
+        focus?.stop()
         backdrop.delegate = nil
         panel.orderOut(nil)
         panel.close()
