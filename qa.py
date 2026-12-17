@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -35,10 +36,15 @@ def digest(files):
     return h.hexdigest()
 
 
+@functools.lru_cache(maxsize=1)
+def toolchain():
+    return output("xcodebuild", "-version")
+
+
 def build(name, paths, signed=False, *, flags=()):
     exe = OUT / name
     key = OUT / (name + ".key")
-    signature = json.dumps([signed, flags]) + digest(paths + ["qa.py"]) + output("xcodebuild", "-version")
+    signature = json.dumps([signed, flags]) + digest(paths + ["qa.py"]) + toolchain()
     if not exe.exists() or not key.exists() or key.read_text() != signature:
         subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-parse-as-library",
                         "-O", "-whole-module-optimization", *flags, *paths, "-o", exe], check=True)
@@ -240,7 +246,10 @@ def analyze_switch(rows, brightness=40):
 
 def verify(app):
     subprocess.run(["codesign", "--verify", "--strict", "-R",
-                    '=identifier "jp.shinaps.Kage" and certificate leaf[subject.OU] = "33RSY8F4CU"', app], check=True)
+                    '=identifier "jp.shinaps.Kage" and anchor apple generic '
+                    'and certificate 1[field.1.2.840.113635.100.6.2.6] '
+                    'and certificate leaf[field.1.2.840.113635.100.6.1.13] '
+                    'and certificate leaf[subject.OU] = "33RSY8F4CU"', app], check=True)
 
 
 def running_pid(starting=False):
@@ -306,25 +315,39 @@ def installed(app=APP, *, starting=False, brightness=40, area=None, focus=None):
     return pid, digest([path])
 
 
-def trial_build():
-    app = OUT / "trial/Kage.app"
+def trial_build(*, incremental=False):
+    name = "edit" if incremental else "trial"
+    app = OUT / name / "Kage.app"
     inputs = ["build.sh", *sorted(Path("Sources").glob("*.swift")), *sorted(Path("Resources").glob("*"))]
-    key = OUT / "trial.key"
-    expected = digest(inputs) + output("xcodebuild", "-version")
-    if not key.exists() or not app.exists() or key.read_text() != expected:
-        subprocess.run(["./build.sh"], env=dict(os.environ, BUILD_DIR=str(app.parent)), check=True)
+    key = OUT / (name + ".key")
+    expected = digest(inputs) + toolchain()
+    if key.exists() and app.exists() and key.read_text() == expected:
+        verify(app)
+    else:
+        key.unlink(missing_ok=True)
+        command = ["./build.sh"]
+        if incremental:
+            cache = app.parent / "objects"
+            cache.mkdir(parents=True, exist_ok=True)
+            outputs = {"": {"swift-dependencies": str(cache / "master.swiftdeps")}}
+            for source in sorted(Path("Sources").glob("*.swift")):
+                outputs[str(source)] = {"object": str(cache / (source.stem + ".o")),
+                                        "swift-dependencies": str(cache / (source.stem + ".swiftdeps"))}
+            mapping = cache / "map.json"
+            mapping.write_text(json.dumps(outputs))
+            command.extend(["--incremental", mapping])
+        subprocess.run(command, env=dict(os.environ, BUILD_DIR=str(app.parent)), check=True)
         verify(app)
         key.write_text(expected)
-    verify(app)
     return app
 
 
 @contextlib.contextmanager
-def trial(*, baseline=False, brightness=40):
+def trial(*, baseline=False, brightness=40, focus_app=None, check=None):
     # Keep the installed bundle intact, even on a failed build or a bad frame.
     # A paused installation must not be restarted into an active session.
-    app = None if baseline else trial_build()
-    check = build("Load", ["Benchmarks/Load.swift"], True)
+    app = None if baseline else (focus_app or trial_build())
+    check = check or build("Load", ["Benchmarks/Load.swift"], True)
     original = installed(brightness=brightness)
     subprocess.run([check, "--check-only", original[0]], check=True)
     if installed(brightness=brightness) != original:
@@ -357,18 +380,20 @@ def trial(*, baseline=False, brightness=40):
             if pending:
                 interrupt(pending[0], None)
             if not baseline:
-                # These fixtures expect a uniform tint at 10%. Override only the trial process.
-                candidate = subprocess.Popen([app / "Contents/MacOS/Kage", "-brightAreaPercent", "10",
-                                              "-focusEnabled", "NO"])
+                # Override only the trial process. Never mutate saved preferences.
+                options = ["-brightAreaPercent", "5", "-focusEnabled", "YES"] if focus_app else [
+                    "-brightAreaPercent", "10", "-focusEnabled", "NO"]
+                candidate = subprocess.Popen([app / "Contents/MacOS/Kage", *options])
             for sig in interruptions:
                 signal.signal(sig, interrupt)
             if pending:
                 interrupt(pending[0], None)
-            time.sleep(1)
+            if not focus_app:
+                time.sleep(1)
             if baseline:
                 yield None
                 return
-            if installed(app, brightness=brightness)[0] != str(candidate.pid):
+            if installed(app, brightness=brightness, starting=True)[0] != str(candidate.pid):
                 raise ValueError("trial process changed")
             subprocess.run([check, "--wait-ready", str(candidate.pid)], check=True)
             yield app
@@ -464,29 +489,40 @@ def summarize_load(samples, running, *, mixed=False):
     return metrics, ok, samples
 
 
-def analyze_focus_pace(times):
+FOCUS_PHASES = ("single", "dual", "move")
+
+
+def failed_phases(metrics):
+    return [key for key in FOCUS_PHASES if key + "_fps" in metrics
+            and (metrics[key + "_fps"] < 60 or metrics[key + "_max_ms"] > 17)]
+
+
+def analyze_focus_pace(times, *, quick_phase=None):
+    if quick_phase is not None and quick_phase not in FOCUS_PHASES:
+        raise ValueError("unknown motion")
+    phases = (quick_phase,) if quick_phase else FOCUS_PHASES
+    # Short diagnostics never enter qa.py's continuous acceptance run.
+    duration = 1000 if quick_phase else 3300
     # Compare like-for-like steady motion, separately from recording.
     # Include intervals straddling either boundary to catch long stalls.
-    if (not times or times[0] >= 600 or times[-1] < 11900
+    if (not times or times[0] >= 600 or times[-1] < (len(phases) - 1) * 4000 + 600 + duration
             or any(b < a for a, b in zip(times, times[1:]))):
         raise ValueError("incomplete Metal presentation timeline")
     # Multiple drawables can report one display time at startup. Count
     # that instant only once, retaining every callback in the raw record.
     presented = list(dict.fromkeys(times))
     metrics = {}
-    passed = True
-    for index, phase in enumerate(("single", "dual", "move")):
+    for index, phase in enumerate(phases):
         start = index * 4000 + 600
-        end = start + 3300
+        end = start + duration
         count = sum(start <= t < end for t in presented)
         gaps = [b - a for a, b in zip(presented, presented[1:]) if b > start and a < end]
-        metrics[phase + "_fps"] = round(count / 3.3, 2)
+        metrics[phase + "_fps"] = round(count * 1000 / duration, 2)
         metrics[phase + "_max_ms"] = max(gaps)
         # The baseline reports stalls over 1.5 refresh periods separately.
-        # Passing requires 60 Hz for 3.3 s, with millisecond rounding only.
+        # Acceptance uses 3.3 s at 60 Hz. Both modes allow only ms rounding.
         metrics[phase + "_stalls"] = sum(g > 25 for g in gaps)
-        passed &= count >= 198 and max(gaps) <= 17
-    return metrics, passed, times
+    return metrics, not failed_phases(metrics), times
 
 
 def main():
@@ -597,6 +633,8 @@ def run(args):
                 continue
             if args.mode not in ("cycle", "trial"):
                 passed &= measure(args.mode, brightness=brightness)["passed"]
+                if args.mode == "focus-pace" and not passed:
+                    break
                 continue
             # Preserve failures even when a later stage passes. Link the raw
             # numeric results to this run so the next iteration cannot replace them.

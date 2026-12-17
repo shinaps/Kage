@@ -112,12 +112,23 @@ import AppKit
         let board = sheets[0].0.contentView!
         board.wantsLayer = true
         guard let layer = board.layer, let meter = PresentationClock(parent: layer) else { throw LoadError.inactive }
-        sheets[1].1.isHidden = true
+        // A focused run starts directly in the requested phase. Its cold
+        // start cannot replace the continuous three-phase acceptance run.
+        let phase = CommandLine.arguments.dropFirst().dropLast().first
+        let offset: Double
+        switch phase {
+        case nil, "single": offset = 0
+        case "dual": offset = 4
+        case "move": offset = 8
+        default: throw LoadError.inactive
+        }
+        sheets[1].1.isHidden = offset == 0
         let start = CACurrentMediaTime()
         var checked = -1
         while true {
-            let t = CACurrentMediaTime() - start
-            if t >= 12 { break }
+            let elapsed = CACurrentMediaTime() - start
+            if elapsed >= (phase == nil ? 12 : 1.7) { break }
+            let t = elapsed + offset
             if Int(t) > checked {
                 try verifyPanels()
                 checked = Int(t)
