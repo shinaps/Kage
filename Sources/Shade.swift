@@ -119,28 +119,18 @@ final class Shade: NSObject, CALayerDelegate {
             guard let gray = matrix(weight + weight + weight + white, premultiplied: true),
                 let clear = matrix([Float](repeating: 0, count: 20), premultiplied: true)
             else { return nil }
-            let sensors = (0..<4).map { _ in
-                probe([paper, gray, average, clear], track: true)
+            @MainActor func sensors(_ count: Int) -> [CALayer] {
+                (0..<count).map { _ in probe([paper, gray, average, clear], track: true) }
             }
-            // Moving pages can outrun the box. Protect new white areas
-            // during tracking, intersecting two scales to spare small controls.
-            // The mask selects a single tint even where the regions overlap.
-            @MainActor func safety(_ radius: Float, _ cutoff: Float, _ scale: Double) -> CALayer? {
-                guard let blur = filter("gaussianBlur", requiring: ["inputRadius", "inputNormalizeEdges"]),
-                    let limit = matrix(
-                        [Float](repeating: 0, count: 15) + [
-                            40, 0, 0, 0, 0.5 - 40 * cutoff * AreaThreshold.vote,
-                        ])
-                else { return nil }
-                blur.setValue(radius, forKey: "inputRadius")
-                blur.setValue(true, forKey: "inputNormalizeEdges")
-                return probe([paper, gray, blur, limit], scale: scale)
+            // During a jump the compositor can cover a newly bright
+            // section before the next asynchronous luma callback.
+            @MainActor func safety(_ fraction: CGFloat) -> CALayer? {
+                guard let limit = tint(Float(fraction) * AreaThreshold.vote) else { return nil }
+                // These larger zones only need a yes/no vote. Half
+                // the probe resolution on each axis limits GPU work.
+                return probe([paper, gray, average, limit, spread], scale: 0.03125)
             }
-            // The wide pass rejects isolated buttons. The narrow pass
-            // keeps that wider footprint from shading adjacent dark text.
-            guard let broad = safety(52, 0.16, 0.0625), let fine = safety(7, 0.12, 0.125) else { return nil }
-            broad.mask = fine
-            return RectFocus(bounds: localBounds, sensors: sensors, guardLayer: broad)
+            return RectFocus(bounds: localBounds, makeSensors: sensors, makeSafety: safety)
         }
         super.init()
         guard panel.responds(to: NSSelectorFromString("_setShouldAutoFlattenLayerTree:")),
