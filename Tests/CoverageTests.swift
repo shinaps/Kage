@@ -69,8 +69,8 @@ enum CoverageTests {
             (0..<count).map { _ in CALayer() }
         }, makeSafety: { _ in CALayer() })
 
-        func respond(_ paper: [CGRect]) {
-            let batch = sensors
+        func respond(_ paper: [CGRect], reversed: Bool = false) {
+            let batch = reversed ? Array(sensors.reversed()) : sensors
             for sensor in batch where sensor.superlayer != nil {
                 let r = sensor.frame
                 precondition(!r.isEmpty && !r.isInfinite)
@@ -105,6 +105,61 @@ enum CoverageTests {
         func contains(_ x: CGFloat, _ y: CGFloat) -> Bool {
             shape?.path?.contains(CGPoint(x: x, y: y)) == true
         }
+
+        // A divider can jump in a single refresh. Only the vacated
+        // strip should fade. Test repeated changes in both axes,
+        // including an odd physical pixel at each backing scale.
+        let pane = CGRect(x: 720 / scale, y: 180 / scale, width: 2520 / scale, height: 1800 / scale)
+        for edge in [CGRectEdge.minXEdge, .maxXEdge, .minYEdge, .maxYEdge] {
+            scan([pane])
+            let mask = tint.mask
+            let exterior = mask?.sublayers?.last
+            exterior?.removeAnimation(forKey: "settle")
+            var current = pane
+            for amount: CGFloat in [205, 1, 100] {
+                current = current.divided(atDistance: amount / scale, from: edge).remainder
+                for step in 0..<12 {
+                    respond([current], reversed: step.isMultiple(of: 2))
+                    precondition(tint.mask === mask && exterior?.animationKeys() == nil)
+                    precondition(shape?.path?.boundingBoxOfPath.contains(current) == true)
+                }
+                precondition(shape?.path?.boundingBoxOfPath == current)
+            }
+            for _ in 0..<4 where tint.mask != nil { respond([pane]) }
+            precondition(tint.mask == nil)
+            focus.stop()
+        }
+
+        // When both ends are missing, a single edge cannot locate
+        // the whole page. Skip repeated full-size strip verification.
+        scan([pane])
+        let centered = pane.insetBy(dx: 48 / scale, dy: 0)
+        for _ in 0..<16 {
+            respond([centered])
+            precondition(!sensors.contains { $0.frame.width == 48 / scale && $0.frame.height == pane.height })
+            precondition(shape?.path?.boundingBoxOfPath == pane)
+        }
+        let oneSide = pane.divided(atDistance: 48 / scale, from: .minXEdge).remainder
+        for _ in 0..<16 { respond([oneSide]) }
+        precondition(shape?.path?.boundingBoxOfPath == oneSide)
+        focus.stop()
+
+        // Re-expanding in the middle of confirmation invalidates
+        // the candidate. Never apply a late narrow mask to a wide page.
+        scan([pane])
+        let narrow = pane.divided(atDistance: 205 / scale, from: .minXEdge).remainder
+        for _ in 0..<12 {
+            if sensors.contains(where: { $0.frame.width == 205 / scale && $0.frame.height == pane.height }) {
+                break
+            }
+            respond([narrow])
+        }
+        precondition(sensors.contains { $0.frame.width == 205 / scale && $0.frame.height == pane.height })
+        for _ in 0..<8 {
+            respond([pane])
+            precondition(shape?.path?.boundingBoxOfPath == pane)
+        }
+        focus.stop()
 
         // A one-pixel offset on Retina puts both edges between points.
         // The exterior probes must not count a pixel inside the page.
@@ -301,6 +356,23 @@ enum CoverageTests {
             respond([sheet.offsetBy(dx: 450, dy: 0)])
         }
         precondition(tint.mask == nil)
+        focus.stop()
+
+        // Starting with white paper must not train the model to trim
+        // a later slide's full-width dark photo or thin white caption.
+        scan([sheet])
+        let caption = CGRect(x: 96, y: 1790, width: 2880, height: 8)
+        let thinCaption = [CGRect(x: 96, y: 302, width: 2880, height: 1220),
+                           CGRect(x: 96, y: 1790, width: 1080, height: 8)]
+        let nearCaption = [thinCaption[0], CGRect(x: 96, y: 1640, width: 2880, height: 8)]
+        let shallowCaption = [CGRect(x: 96, y: 302, width: 2880, height: 1440),
+                              CGRect(x: 96, y: 1842, width: 2592, height: 3)]
+        for page in [flushPhoto, flushPhoto + [caption], thinCaption, nearCaption, shallowCaption, [sheet]] {
+            for _ in 0..<16 {
+                respond(page)
+                precondition(shape?.path?.boundingBoxOfPath == sheet)
+            }
+        }
         focus.stop()
 
         scan([sheet])

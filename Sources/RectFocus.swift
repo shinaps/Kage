@@ -33,9 +33,9 @@ final class RectFocus: NSObject, CALayerDelegate {
     private var retry: Task<Void, Never>?
     private var attempted = false
     private var initialVotes: [CGFloat]?
-    private var watchCount: Int { min(2, outside.count - watchRow * 2) }
+    private var watchCount: Int { outside.isEmpty ? 0 : 1 }
     private var lastInterior: CGFloat = 0
-    private var interior: CGFloat = 0
+    private var missingIndex: Int?
     private var startIndex = 0
     private var pending = Set<Int>()
     private var frames = [CGRect]()
@@ -67,8 +67,8 @@ final class RectFocus: NSObject, CALayerDelegate {
         let side: Int
     }
     private var pendingChecks = [EdgeCheck]()
-    private var verifyRecession = false
-    private var missingEdge = false
+    private var retreat: EdgeRetreat?
+    private let released = CAShapeLayer()
     private var unresolved = false
     private var cornerShares = [CGFloat]()
     private var samplingCorners: Bool { watching && cornerShares.count < 4 && !unresolved && frames.count == 1 }
@@ -105,16 +105,17 @@ final class RectFocus: NSObject, CALayerDelegate {
         initialVotes = nil
         backdrop.mask = nil
         cover.removeAllAnimations()
+        released.removeAllAnimations()
+        released.removeFromSuperlayer()
+        retreat = nil
         self.backdrop = backdrop
         startIndex = 0
         outside.removeAll()
         measured = 0
-        lastInterior = 0
+        missingIndex = nil
         frames.removeAll()
         checks.removeAll()
         cornerShares.removeAll()
-        verifyRecession = false
-        missingEdge = false
         checkIndex = 0
         pass = 0
         layout = .document
@@ -180,10 +181,9 @@ final class RectFocus: NSObject, CALayerDelegate {
         for sensor in sensors { sensor.removeFromSuperlayer() }
         // New probes keep delayed callbacks from a previous position
         // out of the next batch, including when switching monitoring rows.
-        if verifyRecession {
-            // Check the inner edge at native resolution, and the
-            // amount of bright content at low resolution.
-            sensors = makeSensors(1, 1) + makeSensors(1, 0.0625)
+        let retreatStrips = retreat?.strips
+        if let retreat {
+            sensors = retreat.measuringInterior ? makeSensors(3, 1) + makeSensors(1, 0.0625) : makeSensors(4, 1)
         } else {
             let count = watchRow >= 0 ? watchCount + 1 : 4
             // The short cross sections need native samples to separate
@@ -194,11 +194,13 @@ final class RectFocus: NSObject, CALayerDelegate {
                 let native = samplingCorners || compact != nil
                 sensors = makeSensors(count, native ? 1 : [0.0625, 0.125, 0.5, 1][pass])
             }
-            if watchRow >= 0 { sensors += makeSensors(1, 1) }
+            if watchRow >= 0 { sensors += makeSensors(2, 1) }
         }
         pending = Set(sensors.indices)
         for (i, sensor) in sensors.enumerated() {
-            if case let .checking(strips, _) = compact {
+            if let retreatStrips {
+                sensor.frame = retreatStrips[i]
+            } else if case let .checking(strips, _) = compact {
                 sensor.frame = strips[i]
             } else if samplingCorners {
                 let r = frames[0]
@@ -443,24 +445,15 @@ final class RectFocus: NSObject, CALayerDelegate {
     }
 
     private func watchRegion(_ i: Int) -> (CGRect, CGFloat) {
-        if verifyRecession || (watchRow >= 0 && i >= watchCount) {
-            let check = checks[checkIndex]
-            if !verifyRecession {
-                // Measure the page at the same instant as its edge.
-                // A second, later pair can then distinguish continued
-                // movement from a page turn in just one refresh.
-                if i == watchCount { return (frames[check.frame], 0) }
-                return (check.rect, check.share)
-            }
-            // A dark photo can cross the first probe without moving
-            // the page. Confirm a retreat along the whole inner edge.
-            let frame = frames[check.frame]
-            if i == 1 { return (frame, 0) }
-            let side: [CGRectEdge] = [.minXEdge, .maxXEdge, .minYEdge, .maxYEdge]
-            return (frame.divided(atDistance: 1 / scale, from: side[check.side]).slice, 0.10)
+        if watchRow >= 0 && i >= watchCount {
+            // Check opposite edges together. A drag that uncovers one
+            // side and expands the other needs immediate protection.
+            if i == watchCount { return (frames[checks[checkIndex].frame], 0) }
+            let check = checks[checkIndex + i - watchCount - 1]
+            return (check.rect, check.share)
         }
         guard !outside.isEmpty else { return (bounds, 1) }
-        let index = watchRow < 0 ? measured + i : watchRow * 2 + i
+        let index = watchRow < 0 ? measured + i : watchRow + i
         let zone = outside[index % outside.count]
         return (zone.rect, zone.share)
     }
@@ -690,10 +683,25 @@ final class RectFocus: NSObject, CALayerDelegate {
             if layout == .uniformGrid {
                 let cell = frames[frameIndex]
                 gridTemplate = fitted.offsetBy(dx: -cell.minX, dy: -cell.minY)
+            } else if layout == .staggeredGrid {
+                // Opposite panels in the same row often mirror their
+                // outer margins. Try that position first, still requiring
+                // all four native edges before accepting the shortcut.
+                gridTemplate = nil
+                let cell = frames[frameIndex]
+                if cell.minX == 0 && frameIndex + 1 < frames.count {
+                    let next = frames[frameIndex + 1]
+                    if next.maxX == bounds.maxX && next.minY == cell.minY {
+                        gridTemplate = CGRect(x: next.width - fitted.maxX, y: fitted.minY - cell.minY,
+                                              width: fitted.width, height: fitted.height)
+                    }
+                }
             }
             if compact != nil { compact = exteriorCheck(fitted, near: true) }
             frames[frameIndex] = fitted
-            checks.append(contentsOf: pendingChecks)
+            // Callbacks may arrive out of order. Monitoring samples
+            // each opposing pair together, even for separate panels.
+            checks.append(contentsOf: pendingChecks.sorted { $0.side < $1.side })
         } else if previous != nil {
             unresolved = true
         } else if testingTemplate {
@@ -738,8 +746,57 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
     }
 
-    private func reveal(on backdrop: CALayer) {
-        guard !unresolved, !frames.isEmpty else { return }
+    private func advanceWatch() {
+        // Checks are stored in pairs, horizontal then vertical.
+        checkIndex = ((checkIndex / 2 + 1) * 2) % checks.count
+    }
+
+    private func acceptRetreat(_ result: EdgeRetreat) {
+        let index = checks[checkIndex].frame
+        let remaining = result.split.remainder
+        frames[index] = remaining
+        // Keep each probe on the surviving portion of its own side.
+        for i in checks.indices where checks[i].frame == index {
+            let side = checks[i].side
+            let edge: CGRectEdge = [.minXEdge, .maxXEdge, .minYEdge, .maxYEdge][side]
+            let vertical = side < 2
+            let strip = remaining.divided(atDistance: 1 / scale, from: edge).slice
+            let offset: CGFloat = (side.isMultiple(of: 2) ? -1 : 1) / scale
+            let pair = strip.union(strip.offsetBy(dx: vertical ? offset : 0, dy: vertical ? 0 : offset))
+                .intersection(bounds)
+            let baseline: CGFloat = pair == strip ? 1 : 0.5
+            checks[i] = EdgeCheck(rect: pair, share: baseline, frame: index, side: side)
+        }
+        let old = outside
+        prepareOutside()
+        for i in outside.indices {
+            let zone = outside[i].rect
+            // Retain existing baselines. Taking a fresh reading here
+            // could normalize a second window arriving during the fit.
+            let light = old.reduce(CGFloat.zero) { total, part in
+                let overlap = zone.intersection(part.rect)
+                return total + (overlap.isEmpty ? 0 : overlap.width * overlap.height * part.share)
+            }
+            outside[i].share = light / (zone.width * zone.height)
+        }
+        watchRow = 0
+        // Fade the old path over the new one in a single alpha mask.
+        // This preserves rounded cutouts and leaves the overlap solid.
+        // Keep this local fade brief so the divider does not feel sticky.
+        released.contentsScale = scale
+        released.frame = bounds
+        released.path = fill.path
+        released.opacity = 0
+        envelope.insertSublayer(released, above: fill)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = 0.16
+        released.add(fade, forKey: "release")
+        updateMask()
+    }
+
+    private func updateMask() {
         let path = CGMutablePath()
         safety.sublayers = nil
         addSafetyZones()
@@ -751,7 +808,7 @@ final class RectFocus: NSObject, CALayerDelegate {
             // the exterior baseline. Cover jumps too small for the
             // coarse display guard without activating on a small icon.
             if frames.count == 1 {
-                addPerimeter(frame, pixels: 192, threshold: 0.15)
+                addPerimeter(frame, pixels: EdgeRetreat.guardPixels, threshold: 0.15)
             }
             addPerimeter(frame, pixels: 64, threshold: 0.040)
             addPerimeter(frame, pixels: 10, threshold: 0.020)
@@ -785,13 +842,20 @@ final class RectFocus: NSObject, CALayerDelegate {
             }
         }
         fill.path = path
+    }
+
+    private func reveal(on backdrop: CALayer) {
+        guard !unresolved, !frames.isEmpty else { return }
+        updateMask()
         backdrop.mask = envelope
         cover.opacity = 0
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1
         fade.toValue = 0
         // Only the exterior changes opacity. Never animate the path.
-        fade.duration = 0.40
+        // Leave time for the edge checks without prolonging the
+        // wait for adjacent faces after a slide appears.
+        fade.duration = 0.25
         fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         cover.add(fade, forKey: "settle")
     }
@@ -799,6 +863,30 @@ final class RectFocus: NSObject, CALayerDelegate {
     @objc func backdropLayer(_ layer: CALayer, didChangeLuma value: Double) {
         guard value.isFinite, let backdrop, let i = sensors.firstIndex(of: layer) else { return }
         let share = min(1, max(0, value / Double(AreaThreshold.vote)))
+        if retreat != nil {
+            guard pending.remove(i) != nil else { return }
+            retreat?.record(share, at: i)
+            guard pending.isEmpty, var result = retreat else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            let light = tiles.reduce(0, +) * bounds.width * bounds.height / CGFloat(tiles.count)
+            let decision = result.next(previousInterior: lastInterior, initialLight: light,
+                                       fullScreen: result.frame == bounds)
+            switch decision {
+            case .protect:
+                start(on: backdrop)
+                return
+            case .measure:
+                retreat = result
+            case .keep, .release:
+                if decision == .release { acceptRetreat(result) }
+                retreat = nil
+                advanceWatch()
+            }
+            nextBatch()
+            return
+        }
         if case let .checking(strips, phase) = compact {
             guard pending.remove(i) != nil else { return }
             verifyExterior(strips[i], pass: phase, share: share, on: backdrop)
@@ -840,26 +928,16 @@ final class RectFocus: NSObject, CALayerDelegate {
                 CATransaction.commit()
                 return
             }
-            let edgeCheck = !verifyRecession && i == watchCount + 1
+            let edgeCheck = i > watchCount
             // One physical pixel in the final 20-pixel probe changes
             // the share by five points, above one quantization step.
             let delta = share - expected
             let changed: Bool
-            if verifyRecession {
-                if i == 0 { missingEdge = delta < 0 } else { interior = share }
-                guard pending.isEmpty else { return }
-                // A single change can be a page with any number of
-                // dark borders. A moving divider keeps shrinking the
-                // bright area. A vanished panel needs no residual mask.
-                let frame = frames[checks[checkIndex].frame]
-                let shrinking = lastInterior - interior > 0.03
-                changed = missingEdge && (shrinking || interior < 0.03 || frame == bounds)
-                missingEdge = false
-            } else if i == watchCount {
+            if i == watchCount {
                 lastInterior = share
                 changed = false
             } else if edgeCheck {
-                missingEdge = delta < -0.03
+                if delta < -0.03 { missingIndex = checkIndex + i - watchCount - 1 }
                 changed = delta > 0.03
             } else {
                 let span = max(layer.frame.width, layer.frame.height) * scale
@@ -869,9 +947,15 @@ final class RectFocus: NSObject, CALayerDelegate {
                 guard pending.isEmpty else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                if !verifyRecession { watchRow = (watchRow + 1) % max(1, (outside.count + 1) / 2) }
-                verifyRecession = missingEdge
-                if !verifyRecession { checkIndex = (checkIndex + 1) % checks.count }
+                watchRow = (watchRow + 1) % max(1, outside.count)
+                if let missingIndex {
+                    checkIndex = missingIndex
+                    self.missingIndex = nil
+                    let check = checks[missingIndex]
+                    retreat = EdgeRetreat(frame: frames[check.frame], side: check.side, scale: scale)
+                } else {
+                    advanceWatch()
+                }
                 nextBatch()
                 CATransaction.commit()
                 return
