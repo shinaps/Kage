@@ -1,10 +1,12 @@
 # Kage
 
+https://github.com/user-attachments/assets/d22a4b12-5885-4cc8-85ee-29ef8cddb8c1
+
+**サングラスより、Kage。**（音声あり・約31秒）　[フルHD版をダウンロード](https://github.com/shinaps/Kage/releases/download/v0.13.2/Kage-Promo.mp4)
+
 Kage は、白いページや書類を開いたときのまぶしさを抑える macOS 用のメニューバーアプリです。画面収録の許可は不要です。
 
 [**最新版をダウンロード**](https://github.com/shinaps/Kage/releases/latest)　·　Apple シリコン搭載の Mac、macOS 27 以降
-
-[**会議とメールで見る Kage 0.13.2 の実機デモ（MP4・42秒）**](https://github.com/shinaps/Kage/releases/download/v0.13.2/Kage-0.13.2-demo.mp4)
 
 ## 白いメールを開いたまま、隣のメモを読む
 
@@ -12,7 +14,9 @@ Kage は、白いページや書類を開いたときのまぶしさを抑える
 
 [![右のメールを狭めると、左の持ち物リストが元の明るさに戻る様子](docs/resize.gif)](https://github.com/shinaps/Kage/releases/download/v0.13.2/Kage-0.13.2-demo.mp4)
 
-動画は公開版を使い、架空の会議とメールを Mac で等速録画しました。上の GIF は動画の後半から切り出したものです。変化が見えるように、補正中の明るさは 50％（初期値は 85％）、補正を始める面積は会議で 10％、メールで 5％に設定しています。
+[**会議とメールで見る Kage 0.13.2 の実機デモ（MP4・42秒）**](https://github.com/shinaps/Kage/releases/download/v0.13.2/Kage-0.13.2-demo.mp4)
+
+この42秒のデモでは、公開版を使って架空の会議とメールを Mac で等速録画しました。上の GIF はデモの後半から切り出したものです。変化が見えるように、補正中の明るさは 50％（初期値は 85％）、補正を始める面積は会議で 10％、メールで 5％に設定しています。
 
 ## 会議で急に白い資料が共有されたら
 
