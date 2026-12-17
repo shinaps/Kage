@@ -64,39 +64,221 @@ enum CoverageTests {
         let root = CALayer()
         let tint = CALayer()
         root.addSublayer(tint)
-        var sensors = [CALayer]()
-        let focus = RectFocus(bounds: bounds, makeSensors: { count in
-            sensors = (0..<count).map { _ in CALayer() }
-            return sensors
+        var sensors: [CALayer] { root.sublayers?.filter { $0 !== tint } ?? [] }
+        let focus = RectFocus(bounds: bounds, scale: 1, makeSensors: { count, _ in
+            (0..<count).map { _ in CALayer() }
         }, makeSafety: { _ in CALayer() })
+
+        func respond(_ paper: [CGRect]) {
+            let batch = sensors
+            for sensor in batch where sensor.superlayer != nil {
+                let r = sensor.frame
+                precondition(!r.isEmpty && !r.isInfinite)
+                let area = paper.reduce(CGFloat.zero) { sum, page in
+                    let part = r.intersection(page)
+                    return part.isNull ? sum : sum + part.width * part.height
+                }
+                focus.backdropLayer(sensor, didChangeLuma: area / (r.width * r.height) * Double(AreaThreshold.vote))
+            }
+        }
 
         func scan(_ paper: [CGRect]) {
             focus.start(on: tint)
             let stale = sensors[0]
             focus.backdropLayer(stale, didChangeLuma: .nan)
             precondition(tint.mask == nil)
-            for _ in 0..<16 {
-                let batch = sensors
-                for sensor in batch where sensor.superlayer != nil {
-                    let r = sensor.frame
-                    let area = paper.reduce(CGFloat.zero) { sum, page in
-                        let part = r.intersection(page)
-                        return part.isNull ? sum : sum + part.width * part.height
-                    }
-                    let share = area / (r.width * r.height)
-                    focus.backdropLayer(sensor, didChangeLuma: share * Double(AreaThreshold.vote))
+            for _ in 0..<48 {
+                respond(paper)
+                if tint.mask != nil {
+                    // Inspect the first visible path before any later updates.
+                    break
                 }
-                if tint.mask != nil { break }
             }
             precondition(tint.mask != nil)
             focus.backdropLayer(stale, didChangeLuma: 0)
             precondition(tint.mask != nil)
         }
 
-        func contains(_ x: CGFloat, _ y: CGFloat) -> Bool {
-            let shape = tint.mask?.sublayers?.compactMap { $0 as? CAShapeLayer }.first
-            return shape?.path?.contains(CGPoint(x: x, y: y)) == true
+        var shape: CAShapeLayer? {
+            tint.mask?.sublayers?.compactMap { $0 as? CAShapeLayer }.first
         }
+        func contains(_ x: CGFloat, _ y: CGFloat) -> Bool {
+            shape?.path?.contains(CGPoint(x: x, y: y)) == true
+        }
+
+        // The last pixel belongs to the page. Leave the first pixel
+        // outside untouched. Keep square paper corners protected.
+        let isolated = CGRect(x: 1660, y: 600, width: 1160, height: 960)
+        scan([isolated])
+        for d: CGFloat in [-0.5, 0.5] {
+            let expected = d < 0
+            precondition(contains(isolated.minX - d, isolated.midY) == expected)
+            precondition(contains(isolated.maxX + d, isolated.midY) == expected)
+            precondition(contains(isolated.midX, isolated.minY - d) == expected)
+            precondition(contains(isolated.midX, isolated.maxY + d) == expected)
+        }
+        precondition(contains(isolated.minX + 0.5, isolated.minY + 0.5))
+        // A small diagonal translation can fall below all nine coarse
+        // thresholds. Its four exposed corners still need protection.
+        let guardBands = tint.mask?.sublayers?.first?.sublayers ?? []
+        for x in [isolated.minX - 16, isolated.maxX + 16] {
+            for y in [isolated.minY - 16, isolated.maxY + 16] {
+                precondition(guardBands.contains { band in
+                    band.frame.width <= 64 && band.frame.contains(CGPoint(x: x, y: y))
+                })
+            }
+        }
+        for _ in 0..<8 where tint.mask != nil {
+            respond([isolated.offsetBy(dx: 1, dy: 0)])
+        }
+        precondition(tint.mask == nil)
+        focus.stop()
+
+        let offsetPage = CGRect(x: 780, y: 530, width: 1250, height: 970)
+        scan([offsetPage])
+        precondition(shape?.path?.boundingBoxOfPath == offsetPage)
+        focus.stop()
+
+        let neighbor = CGRect(x: 2910, y: 600, width: 200, height: 960)
+        scan([isolated])
+        for _ in 0..<8 where tint.mask != nil { respond([isolated, neighbor]) }
+        precondition(tint.mask == nil)
+        focus.stop()
+
+        // The new window can also arrive between the last edge
+        // measurement and the first exterior baseline.
+        focus.start(on: tint)
+        for _ in 0..<16 {
+            if sensors.first?.frame == CGRect(x: 0, y: 0, width: 3840, height: 600) { break }
+            respond([isolated])
+        }
+        precondition(sensors.first?.frame.height == 600 && tint.mask == nil)
+        let acrossCells = CGRect(x: 3060, y: 900, width: 360, height: 360)
+        for _ in 0..<26 {
+            respond([isolated, acrossCells])
+            precondition(tint.mask == nil || contains(acrossCells.midX, acrossCells.midY))
+        }
+        focus.stop()
+
+        let shallow = CGRect(x: 0, y: 0, width: 2560, height: 720)
+        focus.start(on: tint)
+        for _ in 0..<16 {
+            if sensors.first?.frame == CGRect(x: 0, y: 720, width: 3840, height: 1440) { break }
+            respond([shallow])
+        }
+        precondition(sensors.first?.frame.height == 1440 && tint.mask == nil)
+        let above = CGRect(x: 1500, y: 1200, width: 360, height: 360)
+        for _ in 0..<26 {
+            respond([shallow, above])
+            precondition(tint.mask == nil || contains(above.midX, above.midY))
+        }
+        focus.stop()
+
+        // Changing page content during the fade must not restart
+        // dimming. A new area outside the frame must restore protection.
+        let sheet = CGRect(x: 96, y: 302, width: 2880, height: 1620)
+        let photo = [CGRect(x: 96, y: 302, width: 2880, height: 376),
+                     CGRect(x: 96, y: 1394, width: 2880, height: 528)]
+        scan(photo)
+        precondition(contains(sheet.midX, sheet.midY))
+        let originalPath = shape?.path
+        precondition(originalPath?.boundingBoxOfPath == sheet)
+        let bandAcrossProbe = [CGRect(x: 96, y: 302, width: 2880, height: 1100),
+                               CGRect(x: 96, y: 1830, width: 2880, height: 92)]
+        let fade = tint.mask?.sublayers?.last
+        precondition(fade?.animation(forKey: "settle") != nil)
+        // Remove the first animation to catch re-registration. The
+        // on-display test checks the fade while it is still running.
+        fade?.removeAnimation(forKey: "settle")
+        let flushPhoto = [CGRect(x: 96, y: 302, width: 2880, height: 1100)]
+        let middle = [CGRect(x: 96, y: 600, width: 2880, height: 900)]
+        let inset = [sheet.insetBy(dx: 400, dy: 210)]
+        let corner = [CGRect(x: 96, y: 302, width: 2000, height: 1100)]
+        let threeMargins = [CGRect(x: 496, y: 302, width: 2080, height: 1200)]
+        for page in [[sheet], photo, bandAcrossProbe, flushPhoto, middle, inset, corner, threeMargins, [sheet]] {
+            for _ in 0..<12 {
+                respond(page)
+                precondition(shape?.path != nil && shape?.path == originalPath)
+                precondition(shape?.animationKeys() == nil)
+                precondition(fade === tint.mask?.sublayers?.last && fade?.animationKeys() == nil)
+            }
+        }
+        for _ in 0..<6 where tint.mask != nil {
+            respond([sheet.offsetBy(dx: 450, dy: 0)])
+        }
+        precondition(tint.mask == nil)
+        focus.stop()
+
+        scan([sheet])
+        for _ in 0..<15 { respond(inset) }
+        let secondWindow = CGRect(x: 3150, y: 540, width: 560, height: 1080)
+        for _ in 0..<12 where tint.mask != nil { respond(inset + [secondWindow]) }
+        precondition(tint.mask == nil)
+        focus.stop()
+
+        let avatar = CGRect(x: 3140, y: 920, width: 300, height: 300)
+        scan(photo + [avatar])
+        for _ in 0..<12 {
+            respond([sheet, avatar])
+            precondition(shape?.path?.boundingBoxOfPath == sheet)
+        }
+        focus.stop()
+
+        let tall = CGRect(x: 1345, y: 55, width: 1150, height: 1330)
+        scan([tall])
+        precondition(shape?.path?.boundingBoxOfPath == tall)
+        focus.stop()
+
+        // Staggered slides and a bright camera occupy different rows.
+        // The center participant and the gaps must stay clear.
+        let upper = CGRect(x: 80, y: 1132, width: 1200, height: 676)
+        let camera = CGRect(x: 1320, y: 416, width: 1200, height: 676)
+        let right = upper.offsetBy(dx: 2480, dy: 0)
+        scan([upper, camera, right])
+        for tile in [upper, camera, right] {
+            for x in [tile.minX + 0.5, tile.maxX - 0.5] {
+                precondition(contains(x, tile.midY))
+            }
+            precondition(!contains(tile.midX, tile.minY - 0.5))
+            precondition(!contains(tile.midX, tile.maxY + 0.5))
+        }
+        precondition(!contains(camera.midX, upper.midY))
+        focus.stop()
+
+        // Losing a white edge at the display boundary must also
+        // invalidate a full-screen mask when the window shrinks.
+        scan([bounds])
+        for _ in 0..<10 where tint.mask != nil { respond([isolated]) }
+        precondition(tint.mask == nil)
+        focus.stop()
+
+        // If a fine measurement cannot locate an edge, a padded
+        // approximation must never become visible in its place.
+        focus.start(on: tint)
+        for _ in 0..<24 {
+            if sensors.first.map({ min($0.frame.width, $0.frame.height) <= 20 }) == true {
+                respond([])
+            } else {
+                respond([isolated])
+            }
+            precondition(tint.mask == nil)
+        }
+        focus.stop()
+
+        // A temporarily hidden edge must recover even if none of
+        // the coarse cell totals change after the failed fit.
+        focus.start(on: tint)
+        var interrupted = false
+        for _ in 0..<40 where tint.mask == nil {
+            if !interrupted && sensors.first?.frame.width == 20 {
+                respond([])
+                interrupted = true
+            } else {
+                respond([isolated])
+            }
+        }
+        precondition(interrupted && shape?.path?.boundingBoxOfPath == isolated)
+        focus.stop()
 
         // A tall page may straddle two columns without filling either.
         for page in [CGRect(x: 1520, y: 0, width: 800, height: 1200),
@@ -202,6 +384,11 @@ enum CoverageTests {
             scan(layout.map { grid[$0] })
             for (i, tile) in grid.enumerated() {
                 precondition(contains(tile.midX, tile.midY) == layout.contains(i))
+            }
+            if layout.count == 5 {
+                let remaining = layout.filter { $0 != 4 }.map { grid[$0] }
+                for _ in 0..<32 where tint.mask != nil { respond(remaining) }
+                precondition(tint.mask == nil)
             }
             focus.stop()
             precondition(tint.mask == nil && sensors.allSatisfy { $0.superlayer == nil })

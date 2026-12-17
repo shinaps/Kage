@@ -10,8 +10,13 @@ final class RectFocus: NSObject, CALayerDelegate {
     private static let horizontalMargin: CGFloat = 29
     private static let verticalMargin: CGFloat = 22
     private var sensors = [CALayer]()
-    private let makeSensors: (Int) -> [CALayer]
-    private let makeSafety: (CGFloat) -> CALayer?
+    private let makeSensors: (Int, Double) -> [CALayer]
+    enum Protection {
+        case change(CGFloat)
+        case perimeter(Float)
+        case corner
+    }
+    private let makeSafety: (Protection) -> CALayer?
     private let safety = CALayer()
     private let bounds: CGRect
     private let envelope = CALayer()
@@ -19,21 +24,61 @@ final class RectFocus: NSObject, CALayerDelegate {
     private let cover = CALayer()
     private weak var backdrop: CALayer?
     private var tiles = [CGFloat](repeating: 0, count: columns * rows)
+    private struct Outside {
+        let rect: CGRect
+        var share: CGFloat = 0
+    }
+    private var outside = [Outside]()
+    private var measured = 0
+    private var retry: Task<Void, Never>?
+    private var attempted = false
+    private var initialVotes: [CGFloat]?
+    private var watchCount: Int { min(2, outside.count - watchRow * 2) }
+    private var lastInterior: CGFloat = 0
+    private var interior: CGFloat = 0
     private var startIndex = 0
     private var pending = Set<Int>()
     private var frames = [CGRect]()
     private var watchRow = -1
     private var edges = [CGFloat](repeating: 0, count: 4)
+    private let scale: CGFloat
+    private var pass = 0
+    private enum Layout {
+        case document, uniformGrid, staggeredGrid
+    }
+    private var layout = Layout.document
+    private var panelGrid: Bool { layout != .document }
+    private var gridTemplate: CGRect?
+    private var previous: CGRect?
+    private var testingTemplate = false
+    private struct EdgeCheck {
+        let rect: CGRect
+        let share: CGFloat
+        let frame: Int
+        let side: Int
+    }
+    private var pendingChecks = [EdgeCheck]()
+    private var verifyRecession = false
+    private var missingEdge = false
+    private var unresolved = false
+    private var cornerShares = [CGFloat]()
+    private var samplingCorners: Bool { watching && cornerShares.count < 4 && !unresolved && frames.count == 1 }
+    private var estimates = [CGFloat](repeating: 0, count: 4)
+    private var checks = [EdgeCheck]()
+    private var checkIndex = 0
     private var frameIndex = 0
     private var separators = [CGFloat](repeating: 0, count: 2)
     private var watching: Bool { startIndex == tiles.count && frameIndex == frames.count }
 
-    init(bounds: CGRect, makeSensors: @escaping (Int) -> [CALayer], makeSafety: @escaping (CGFloat) -> CALayer?) {
+    init(bounds: CGRect, scale: CGFloat, makeSensors: @escaping (Int, Double) -> [CALayer],
+         makeSafety: @escaping (Protection) -> CALayer?) {
+        self.scale = scale
         self.makeSafety = makeSafety
         self.bounds = bounds
         self.makeSensors = makeSensors
         super.init()
         envelope.frame = bounds
+        fill.contentsScale = scale
         fill.frame = bounds
         fill.fillColor = NSColor.black.cgColor
         cover.frame = bounds
@@ -45,20 +90,68 @@ final class RectFocus: NSObject, CALayerDelegate {
     }
 
     func start(on backdrop: CALayer) {
+        retry?.cancel()
+        retry = nil
+        attempted = false
+        initialVotes = nil
         backdrop.mask = nil
         cover.removeAllAnimations()
         self.backdrop = backdrop
         startIndex = 0
+        outside.removeAll()
+        measured = 0
+        lastInterior = 0
         frames.removeAll()
+        checks.removeAll()
+        cornerShares.removeAll()
+        verifyRecession = false
+        missingEdge = false
+        checkIndex = 0
+        pass = 0
+        layout = .document
+        gridTemplate = nil
+        previous = nil
+        unresolved = false
         frameIndex = 0
         watchRow = -1
         safety.sublayers = nil
+        fill.removeAllAnimations()
         fill.path = nil
         cover.opacity = 1
         nextBatch()
     }
 
+    // A transient obstruction deserves an immediate second pass.
+    // Persistent uncertainty keeps full protection with much less
+    // sensor churn. A new session cancels the old retry.
+    private func rescan(_ backdrop: CALayer) {
+        // A new window cannot become normal background simply by
+        // surviving a retry. Keep the pre-change votes until the new
+        // layout accounts for it or the display leaves this session.
+        let original = initialVotes
+        if !attempted {
+            start(on: backdrop)
+            initialVotes = original
+            attempted = true
+            return
+        }
+        for sensor in sensors { sensor.removeFromSuperlayer() }
+        sensors.removeAll()
+        retry = Task { @MainActor [weak self, weak backdrop] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, let backdrop, self.backdrop === backdrop else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.start(on: backdrop)
+            self.initialVotes = original
+            self.attempted = true
+            CATransaction.commit()
+        }
+    }
+
     func stop() {
+        retry?.cancel()
+        retry = nil
         guard let backdrop else { return }
         self.backdrop = nil
         pending.removeAll()
@@ -76,11 +169,25 @@ final class RectFocus: NSObject, CALayerDelegate {
         for sensor in sensors { sensor.removeFromSuperlayer() }
         // New probes keep delayed callbacks from a previous position
         // out of the next batch, including when switching monitoring rows.
-        sensors = makeSensors(watchRow >= 0 ? 3 : 4)
-
+        if verifyRecession {
+            // Check the inner edge at native resolution, and the
+            // amount of bright content at low resolution.
+            sensors = makeSensors(1, 1) + makeSensors(1, 0.0625)
+        } else {
+            let count = watchRow >= 0 ? watchCount + 1 : 4
+            sensors = makeSensors(count, samplingCorners ? 1 : [0.0625, 0.125, 0.5, 1][pass])
+            if watchRow >= 0 { sensors += makeSensors(1, 1) }
+        }
         pending = Set(sensors.indices)
         for (i, sensor) in sensors.enumerated() {
-            if frameIndex < frames.count {
+            if samplingCorners {
+                let r = frames[0]
+                let size = min(32 / scale, min(r.width, r.height) / 2)
+                sensor.frame = CGRect(x: i.isMultiple(of: 2) ? r.minX : r.maxX - size,
+                                      y: i < 2 ? r.minY : r.maxY - size, width: size, height: size)
+            } else if pass > 0 {
+                sensor.frame = fineStrip(i)
+            } else if frameIndex < frames.count {
                 // A cell can miss a thin strip of the document. Measure
                 // only the outer edges, away from neighboring corners.
                 let box = frames[frameIndex]
@@ -123,9 +230,48 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
     }
 
-    private static func rectangles(_ tiles: [CGFloat], in bounds: CGRect, separators: [CGFloat]) -> [CGRect] {
+    private func rectangles(allowGrid: Bool) -> [CGRect] {
+        let tiles = self.tiles
+        let columns = Self.columns, rows = Self.rows
+        let horizontalMargin = Self.horizontalMargin
         let w = bounds.width / CGFloat(columns)
         let h = bounds.height / CGFloat(rows)
+        // Split adjacent bright cells only where the thin gutter
+        // samples confirm separate panels. Keep continuous paper whole.
+        let bright = (0..<9).filter { tiles[$0 * 2] > 0.55 && tiles[$0 * 2 + 1] > 0.55 }
+        if allowGrid && bright.count >= 2 && separators.allSatisfy({ $0 < 0.08 }) &&
+            bright.count * 2 == tiles.filter({ $0 > 0.22 }).count {
+            layout = .uniformGrid
+            return bright.map { CGRect(x: CGFloat($0 % 3) * 2 * w, y: CGFloat($0 / 3) * h,
+                                       width: 2 * w, height: h) }
+        }
+        // In two rows of staggered panels the middle band can include
+        // both rows. Joining its votes would shade the faces in between.
+        // Only use this hypothesis when all three bands contain light,
+        // the outer panels alternate, and no cell is close to full.
+        if allowGrid && (tiles.max() ?? 0) < 0.68 && tiles[columns..<(2 * columns)].contains(where: { $0 > 0.25 }) {
+            func panels(_ row: Int) -> Set<Int> {
+                Set((0..<3).filter { x in
+                    let cell = row * columns + 2 * x
+                    return min(tiles[cell], tiles[cell + 1]) > 0.22
+                })
+            }
+            let lower = panels(0), upper = panels(2)
+            let explained = (0..<columns).allSatisfy { col in
+                tiles[columns + col] < 0.23 || lower.contains(col / 2) || upper.contains(col / 2)
+            }
+            if explained && !lower.isEmpty && !upper.isEmpty && lower.isDisjoint(with: upper) {
+                layout = .staggeredGrid
+                var result = [CGRect]()
+                for (row, cells) in [lower, upper].enumerated() {
+                    for col in cells.sorted() {
+                        result.append(CGRect(x: CGFloat(col) * 2 * w, y: row == 0 ? h / 2 : 1.5 * h,
+                                             width: 2 * w, height: h))
+                    }
+                }
+                return result
+            }
+        }
         // Group consecutive columns first. A bounding rectangle around
         // a whole L-shaped group would dim the participant in the gap.
         let minimumShare: CGFloat = 0.23
@@ -143,9 +289,21 @@ final class RectFocus: NSObject, CALayerDelegate {
                     let column = (i + 1) * 2
                     return lo < column && column < col && separators[i] > 0.15
                 }
-                if let i = spans.lastIndex(where: {
-                    $0.lo == lo && $0.hi == col && ($0.top == row || bridgePhoto)
+                // A corner cell may miss the threshold only because
+                // the row contains a short strip of the same page.
+                // Match the normalized horizontal profiles before
+                // joining spans of different widths.
+                if let i = spans.lastIndex(where: { span in
+                    if span.lo == lo && span.hi == col { return span.top == row || bridgePhoto }
+                    guard span.top == row, span.lo < col && span.hi > lo else { return false }
+                    let range = min(span.lo, lo)..<max(span.hi, col)
+                    let a = (row - 1) * columns, b = row * columns
+                    let first = range.map { tiles[a + $0] }.max()!
+                    let last = range.map { tiles[b + $0] }.max()!
+                    return range.allSatisfy { abs(tiles[a + $0] / first - tiles[b + $0] / last) < 0.10 }
                 }) {
+                    spans[i].lo = min(spans[i].lo, lo)
+                    spans[i].hi = max(spans[i].hi, col)
                     spans[i].top = row + 1
                 } else {
                     spans.append((lo, col, row, row + 1))
@@ -195,41 +353,109 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
     }
 
-    // Check overlapping corners before the fade, then watch one
-    // row per batch to detect moves with equal corner totals.
-    private func watchRegion(_ i: Int) -> (CGRect, CGFloat) {
-        watchRow < 0 ? region(i % 2 * 2, i / 2, 4, 2) : region(i * 2, watchRow, 2, 1)
-    }
-
-    // Overlap the safety zones. A page jumping into the next column
-    // may leave the middle column's total brightness unchanged.
-    private func region(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> (CGRect, CGFloat) {
-        var sum: CGFloat = 0
-        for row in y..<(y + height) {
-            for col in x..<(x + width) { sum += tiles[row * Self.columns + col] }
+    // Measure only the space outside the paper. Adding a whole page
+    // to the original votes counts white twice and can hide a second
+    // window. Comparing raw totals makes page turns look like moves.
+    private func prepareOutside() {
+        var pieces = [bounds]
+        for frame in frames {
+            pieces = pieces.flatMap { rect -> [CGRect] in
+                let hit = rect.intersection(frame)
+                guard !hit.isEmpty else { return [rect] }
+                let (bottom, rest) = rect.divided(atDistance: hit.minY - rect.minY, from: .minYEdge)
+                let (top, middle) = rest.divided(atDistance: rect.maxY - hit.maxY, from: .maxYEdge)
+                let left = middle.divided(atDistance: hit.minX - rect.minX, from: .minXEdge).slice
+                let right = middle.divided(atDistance: rect.maxX - hit.maxX, from: .maxXEdge).slice
+                return [bottom, top, left, right].filter { !$0.isEmpty }
+            }
         }
-        let w = bounds.width / CGFloat(Self.columns), h = bounds.height / CGFloat(Self.rows)
-        let rect = CGRect(x: CGFloat(x) * w, y: CGFloat(y) * h,
-                          width: CGFloat(width) * w, height: CGFloat(height) * h)
-        return (rect, sum / CGFloat(width * height))
+        // Leave narrow seams to the native perimeter guards. A
+        // smaller sample has fewer than two votes at 1/32 scale.
+        outside = pieces.filter { min($0.width, $0.height) * scale > 64 }
+            .map { Outside(rect: $0) }
     }
 
-    // Leave a little less headroom here than the six percentage
-    // points used for rescanning. Cover a jump before rebuilding.
+    // A new window may appear between the initial scan and the
+    // exterior probes. Reserve the paper’s share before assigning
+    // votes to the desktop. Ambiguous light keeps full protection.
+    private func unexpectedLight(_ zone: Outside) -> Bool {
+        let area = zone.rect.width * zone.rect.height
+        let white = zone.share * area
+        // A partly occupied boundary cell can plausibly contain
+        // either the paper or a second window. Ignore tiny controls,
+        // but keep protecting a substantial unexplained patch.
+        // A tiny seam may be only four samples across. One boundary
+        // sample there must not prevent restoration of the whole display.
+        let uncertainty = bounds.width * bounds.height * 0.01
+        if white < uncertainty { return false }
+        if zone.share > 0.12 { return true }
+        let w = bounds.width / CGFloat(Self.columns), h = bounds.height / CGFloat(Self.rows)
+        // Reserve the bright part of the panel but allow for ink.
+        // Charging solid white for every slide would attribute the
+        // bright faces of stationary neighbors to a new window.
+        var possible: CGFloat = 0
+        for i in tiles.indices {
+            let cell = CGRect(x: CGFloat(i % Self.columns) * w, y: CGFloat(i / Self.columns) * h,
+                              width: w, height: h)
+            let part = cell.intersection(zone.rect)
+            if part.isEmpty { continue }
+            var remaining = (initialVotes ?? tiles)[i] * w * h
+            for frame in frames {
+                let paper = cell.intersection(frame)
+                if !paper.isEmpty { remaining -= paper.width * paper.height * 0.85 }
+            }
+            possible += min(part.width * part.height, max(0, remaining))
+        }
+        return white > possible + min(area * 0.055, uncertainty)
+    }
+
+    private func watchRegion(_ i: Int) -> (CGRect, CGFloat) {
+        if verifyRecession || (watchRow >= 0 && i >= watchCount) {
+            let check = checks[checkIndex]
+            if !verifyRecession {
+                // Measure the page at the same instant as its edge.
+                // A second, later pair can then distinguish continued
+                // movement from a page turn in just one refresh.
+                if i == watchCount { return (frames[check.frame], 0) }
+                return (check.rect, check.share)
+            }
+            // A dark photo can cross the first probe without moving
+            // the page. Confirm a retreat along the whole inner edge.
+            let frame = frames[check.frame]
+            if i == 1 { return (frame, 0) }
+            let side: [CGRectEdge] = [.minXEdge, .maxXEdge, .minYEdge, .maxYEdge]
+            return (frame.divided(atDistance: 1 / scale, from: side[check.side]).slice, 0.10)
+        }
+        guard !outside.isEmpty else { return (bounds, 1) }
+        let index = watchRow < 0 ? measured + i : watchRow * 2 + i
+        let zone = outside[index % outside.count]
+        return (zone.rect, zone.share)
+    }
+
     private func addSafetyZones() {
-        for y in 0..<Self.rows {
-            for x in [0, 2, 3] {
-                let (rect, baseline) = region(x, y, x == 2 ? 2 : 3, 1)
-                if baseline < 0.94, let zone = makeSafety(baseline + 0.055) {
-                    zone.frame = rect
-                    safety.addSublayer(zone)
-                }
+        for part in outside {
+            // A shift beyond the native perimeter should trip even
+            // when the remaining desktop spans most of the display.
+            var rect = part.rect
+            var baseline = part.share
+            // A short presentation may span two participants. Give a
+            // neighboring tile that fills the remaining column coverage
+            // down to the desktop instead of a clipped patch.
+            if frames.count == 1 && rect.height == frames[0].height && rect.height < bounds.height / 2 {
+                rect = CGRect(x: rect.minX, y: 0, width: rect.width, height: bounds.height)
+                baseline = max(baseline, 0.10)
+            }
+            let span = max(rect.width, rect.height) * scale
+            let margin = min(0.055, 48 / span)
+            if let zone = makeSafety(.change(baseline + margin)) {
+                zone.frame = rect
+                safety.addSublayer(zone)
             }
         }
     }
 
     private func refine(_ index: Int) {
-        // A modest overhang is preferable to an exposed white rim.
+        // Only expand the internal search area. Never display that padding.
         // Never shrink an edge into a dark image inside the page.
         let old = frames[index]
         // Limit inward drift to about a fifth of a 4K column even
@@ -248,22 +474,182 @@ final class RectFocus: NSObject, CALayerDelegate {
         frames[index] = adjusted.insetBy(dx: -Self.horizontalMargin, dy: -Self.verticalMargin).integral
     }
 
-    private func reveal(on backdrop: CALayer) {
-        guard !frames.isEmpty else { return }
-        let path = CGMutablePath()
-        for frame in frames {
-            path.addRoundedRect(in: frame, cornerWidth: 14, cornerHeight: 14)
+    // Only the last short strips run at native resolution. Sample
+    // different parts of each side so a centered photo or a line of
+    // text cannot by itself determine the final edge.
+    private func fineStrip(_ i: Int) -> CGRect {
+        let box = frames[frameIndex]
+        // Portrait pages may straddle two columns without filling
+        // either. Start wider there, then zoom down to 20 pixels.
+        let portrait = box.height >= 0.9 * box.width
+        let radius: CGFloat = [0, portrait ? min(420, box.width * 0.40) : 180, 56, 10 / scale][pass]
+        let axis = min(i < 2 ? bounds.width : bounds.height, max(0, estimates[i]))
+        let along = i < 2 ? box.height : box.width
+        let length = min(along / 8, 64 / scale)
+        let sideFraction: CGFloat = previous != nil ? 0.12 : (portrait ? 0.28 : 0.15)
+        let fraction: CGFloat = i < 2 ? sideFraction : (portrait ? 0.44 : 0.25)
+        // The lower middle of a camera tile often contains a face or nameplate.
+        let position = panelGrid && i == 2 ? 0.84 : (pass == 2 ? max(0.24, fraction) : 1 - fraction)
+        let middle = (i < 2 ? box.minY : box.minX) + along * position
+        let strip = i < 2
+            ? CGRect(x: axis - radius, y: middle - length / 2, width: 2 * radius, height: length)
+            : CGRect(x: middle - length / 2, y: axis - radius, width: length, height: 2 * radius)
+        return strip.intersection(panelGrid && pass == 1 ? box : bounds)
+    }
+
+    private func measureEdge(_ i: Int, strip: CGRect, share: CGFloat) {
+        let low = i < 2 ? strip.minX : strip.minY
+        let high = i < 2 ? strip.maxX : strip.maxY
+        let end = i < 2 ? bounds.width : bounds.height
+        if share >= 0.97 && (i.isMultiple(of: 2) ? low == 0 : high == end) {
+            estimates[i] = i.isMultiple(of: 2) ? 0 : end
+            if pass == 3 {
+                edges[i] = estimates[i]
+                pendingChecks.append(EdgeCheck(rect: strip, share: share, frame: frameIndex, side: i))
+            }
+            return
         }
+        // Solid black or white cannot locate an edge in this strip.
+        guard share > 0.03 && share < 0.97 else { return }
+        let boundary = i.isMultiple(of: 2) ? high - (high - low) * share : low + (high - low) * share
+        let snapped = (boundary * scale).rounded() / scale
+        estimates[i] = snapped
+        if pass == 3 {
+            edges[i] = snapped
+            pendingChecks.append(EdgeCheck(rect: strip, share: share, frame: frameIndex, side: i))
+        }
+    }
+
+    private func beginFit(tryTemplate: Bool = true) {
+        pendingChecks.removeAll()
+        let r = frames[frameIndex]
+        var box = r
+        // An equal grid often shares all four insets. Verify each
+        // predicted edge at native resolution before using it. A miss
+        // costs a single batch and never exposes the provisional path.
+        testingTemplate = tryTemplate && gridTemplate != nil
+        if let previous {
+            box = previous
+        } else if testingTemplate, let gridTemplate {
+            box = gridTemplate.offsetBy(dx: r.minX, dy: r.minY)
+        } else if !panelGrid {
+            box = r.insetBy(dx: Self.horizontalMargin, dy: Self.verticalMargin)
+        }
+        pass = testingTemplate || previous != nil ? 3 : 1
+        estimates = [box.minX, box.maxX, box.minY, box.maxY]
+    }
+
+    private func advanceEdgePass() {
+        if pass == 0 {
+            refine(frameIndex)
+            beginFit()
+            return
+        }
+        if pass < 3 {
+            pass += 1
+            return
+        }
+        if pendingChecks.count == 4 && edges[1] > edges[0] && edges[3] > edges[2] {
+            let fitted = CGRect(x: edges[0], y: edges[2],
+                                width: edges[1] - edges[0], height: edges[3] - edges[2])
+            if layout == .uniformGrid {
+                let cell = frames[frameIndex]
+                gridTemplate = fitted.offsetBy(dx: -cell.minX, dy: -cell.minY)
+            }
+            frames[frameIndex] = fitted
+            checks.append(contentsOf: pendingChecks)
+        } else if previous != nil {
+            unresolved = true
+        } else if testingTemplate {
+            beginFit(tryTemplate: false)
+            return
+        } else if panelGrid {
+            // Bright cells above one another may be a single tall sheet.
+            // Without a measured gap, retry the continuous layout using
+            // the same votes. Never publish the failed grid hypothesis.
+            layout = .document
+            gridTemplate = nil
+            checks.removeAll()
+            frames = rectangles(allowGrid: false)
+            frameIndex = 0
+            pass = 0
+            return
+        } else {
+            unresolved = true
+        }
+        frameIndex += 1
+        pass = 0
+        if panelGrid && frameIndex < frames.count { beginFit() }
+    }
+
+    private func addPerimeter(_ frame: CGRect, pixels: CGFloat, threshold: Float) {
+        let w = pixels / scale
+        let outer = frame.insetBy(dx: -64 / scale, dy: -64 / scale)
+        // Extend the vertical strips past both corners for diagonal drags.
+        let strips = [
+            CGRect(x: frame.minX - w, y: outer.minY, width: w, height: outer.height),
+            CGRect(x: frame.maxX, y: outer.minY, width: w, height: outer.height),
+            CGRect(x: outer.minX, y: frame.minY - w, width: outer.width, height: w),
+            CGRect(x: outer.minX, y: frame.maxY, width: outer.width, height: w),
+        ]
+        for strip in strips {
+            let r = strip.intersection(bounds)
+            if !r.isEmpty, let zone = makeSafety(.perimeter(threshold)) {
+                zone.frame = r
+                zone.mask?.frame = zone.bounds
+                safety.addSublayer(zone)
+            }
+        }
+    }
+
+    private func reveal(on backdrop: CALayer) {
+        guard !unresolved, !frames.isEmpty else { return }
+        let path = CGMutablePath()
+        safety.sublayers = nil
         addSafetyZones()
+        for frame in frames {
+            // A narrow band catches a one-pixel extension even when a
+            // photo crosses most of an edge. A wider, less sensitive
+            // band bridges larger jumps without dimming nearby buttons.
+            addPerimeter(frame, pixels: 64, threshold: 0.040)
+            addPerimeter(frame, pixels: 10, threshold: 0.020)
+            // Only round a corner when four independent samples
+            // agree. A square minus its inscribed quarter-circle has
+            // area (1 - π/4) r². Reserve two luma steps for uncertainty.
+            var radius: CGFloat = 0
+            if let high = cornerShares.max(), let low = cornerShares.min(),
+               high - low < 0.05, low > 0.75, high < 0.96 {
+                let side = min(32 / scale, min(frame.width, frame.height) / 2)
+                radius = side * sqrt((0.96 - high) / (1 - .pi / 4))
+            }
+            if radius > 0 {
+                // The next slide can have square corners at exactly
+                // the same edges. Protect new light in the cutouts in
+                // the compositor without waiting for a callback.
+                let side = ceil(radius * scale) / scale
+                for x in [frame.minX, frame.maxX - side] {
+                    for y in [frame.minY, frame.maxY - side] {
+                        guard let guardLayer = makeSafety(.corner) else {
+                            radius = 0
+                            continue
+                        }
+                        guardLayer.frame = CGRect(x: x, y: y, width: side, height: side)
+                        safety.addSublayer(guardLayer)
+                    }
+                }
+                path.addRoundedRect(in: frame, cornerWidth: radius, cornerHeight: radius)
+            } else {
+                path.addRect(frame)
+            }
+        }
         fill.path = path
         backdrop.mask = envelope
         cover.opacity = 0
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1
         fade.toValue = 0
-        // Soften the return to normal without extending the scan's
-        // visible delay by another half second.
-        fade.duration = 0.30
+        // Only the exterior changes opacity. Never animate the path.
+        fade.duration = 0.40
         fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         cover.add(fade, forKey: "settle")
     }
@@ -271,24 +657,87 @@ final class RectFocus: NSObject, CALayerDelegate {
     @objc func backdropLayer(_ layer: CALayer, didChangeLuma value: Double) {
         guard value.isFinite, let backdrop, let i = sensors.firstIndex(of: layer) else { return }
         let share = min(1, max(0, value / Double(AreaThreshold.vote)))
+        if samplingCorners {
+            guard pending.remove(i) != nil else { return }
+            cornerShares.append(share)
+            if pending.isEmpty {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                nextBatch()
+                CATransaction.commit()
+            }
+            return
+        }
         if watching {
-            // Compare to the scan, not just the previous callback. Also
-            // reject a layout that moved while it was being measured.
             let (_, expected) = watchRegion(i)
             guard pending.remove(i) != nil else { return }
-            if abs(share - expected) <= 0.06 {
+            if watchRow < 0 {
+                if measured + i < outside.count { outside[measured + i].share = share }
+                guard pending.isEmpty else { return }
+                measured += sensors.count
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if measured >= outside.count {
+                    // Never adopt a newly arrived panel as the normal
+                    // background if it appeared during the edge scan.
+                    if outside.contains(where: { unexpectedLight($0) }) {
+                        if initialVotes == nil { initialVotes = tiles }
+                        rescan(backdrop)
+                        CATransaction.commit()
+                        return
+                    }
+                    reveal(on: backdrop)
+                    watchRow = 0
+                }
+                nextBatch()
+                CATransaction.commit()
+                return
+            }
+            let edgeCheck = !verifyRecession && i == watchCount + 1
+            // One physical pixel in the final 20-pixel probe changes
+            // the share by five points, above one quantization step.
+            let delta = share - expected
+            let changed: Bool
+            if verifyRecession {
+                if i == 0 { missingEdge = delta < 0 } else { interior = share }
+                guard pending.isEmpty else { return }
+                // A single change can be a page with any number of
+                // dark borders. A moving divider keeps shrinking the
+                // bright area. A vanished panel needs no residual mask.
+                let frame = frames[checks[checkIndex].frame]
+                let shrinking = lastInterior - interior > 0.03
+                changed = missingEdge && (shrinking || interior < 0.03 || frame == bounds)
+                missingEdge = false
+            } else if i == watchCount {
+                lastInterior = share
+                changed = false
+            } else if edgeCheck {
+                missingEdge = delta < -0.03
+                changed = delta > 0.03
+            } else {
+                let span = max(layer.frame.width, layer.frame.height) * scale
+                changed = delta > min(0.06, 54 / span)
+            }
+            if !changed {
                 guard pending.isEmpty else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                if watchRow < 0 { reveal(on: backdrop) }
-                watchRow = (watchRow + 1) % Self.rows
+                if !verifyRecession { watchRow = (watchRow + 1) % max(1, (outside.count + 1) / 2) }
+                verifyRecession = missingEdge
+                if !verifyRecession { checkIndex = (checkIndex + 1) % checks.count }
                 nextBatch()
                 CATransaction.commit()
                 return
             }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            // A one-pixel move behind a full-width photograph can
+            // leave too little white in each coarse cell. Recheck the
+            // last four edges first, but only for a measured small shift.
+            let hint = edgeCheck && frames.count == 1 && delta > 0.03 && delta < 0.4
+                ? frames.first : nil
             start(on: backdrop)
+            previous = hint
             CATransaction.commit()
             return
         }
@@ -296,6 +745,8 @@ final class RectFocus: NSObject, CALayerDelegate {
         if startIndex < tiles.count {
             if startIndex + i < tiles.count { tiles[startIndex + i] = share }
             else { separators[startIndex + i - tiles.count] = share }
+        } else if pass > 0 {
+            measureEdge(i, strip: layer.frame, share: share)
         } else {
             // Leave room for ink crossing an otherwise bright edge.
             // When a dark image crosses the entire probe its reading
@@ -326,11 +777,25 @@ final class RectFocus: NSObject, CALayerDelegate {
         if startIndex < tiles.count {
             startIndex = min(tiles.count, startIndex + sensors.count)
             if startIndex == tiles.count {
-                frames = Self.rectangles(tiles, in: bounds, separators: separators)
+                if let previous {
+                    frames = [previous]
+                    beginFit()
+                } else {
+                    frames = rectangles(allowGrid: true)
+                    if panelGrid { beginFit() }
+                }
             }
         } else {
-            refine(frameIndex)
-            frameIndex += 1
+            advanceEdgePass()
+        }
+        if watching {
+            // A transient obstruction can hide an edge without changing
+            // the total votes. Retry while the display is still covered.
+            if unresolved || frames.isEmpty {
+                rescan(backdrop)
+                return
+            }
+            prepareOutside()
         }
         nextBatch()
     }

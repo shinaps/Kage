@@ -119,18 +119,31 @@ final class Shade: NSObject, CALayerDelegate {
             guard let gray = matrix(weight + weight + weight + white, premultiplied: true),
                 let clear = matrix([Float](repeating: 0, count: 20), premultiplied: true)
             else { return nil }
-            @MainActor func sensors(_ count: Int) -> [CALayer] {
-                (0..<count).map { _ in probe([paper, gray, average, clear], track: true) }
+            @MainActor func sensors(_ count: Int, _ scale: Double) -> [CALayer] {
+                (0..<count).map { _ in probe([paper, gray, average, clear], scale: scale, track: true) }
             }
             // During a jump the compositor can cover a newly bright
             // section before the next asynchronous luma callback.
-            @MainActor func safety(_ fraction: CGFloat) -> CALayer? {
-                guard let limit = tint(Float(fraction) * AreaThreshold.vote) else { return nil }
-                // These larger zones only need a yes/no vote. Half
-                // the probe resolution on each axis limits GPU work.
-                return probe([paper, gray, average, limit, spread], scale: 0.03125)
+            @MainActor func safety(_ kind: RectFocus.Protection) -> CALayer? {
+                switch kind {
+                case .corner:
+                    guard let on = tint(0.10) else { return nil }
+                    return probe([paper, gray, on], scale: 1)
+                case .perimeter(let threshold):
+                    // A perimeter guard only covers bright samples and
+                    // never changes the surrounding dark background.
+                    guard let on = tint(0.10), let edge = tint(threshold) else { return nil }
+                    let pixels = probe([paper, gray, on], scale: 1)
+                    pixels.mask = probe([paper, gray, average, edge], scale: 1)
+                    return pixels
+                case .change(let fraction):
+                    guard let limit = tint(Float(fraction) * AreaThreshold.vote) else { return nil }
+                    // The larger zones only need a yes/no vote.
+                    return probe([paper, gray, average, limit, spread], scale: 0.03125)
+                }
             }
-            return RectFocus(bounds: localBounds, makeSensors: sensors, makeSafety: safety)
+            return RectFocus(bounds: localBounds, scale: screen.backingScaleFactor,
+                             makeSensors: sensors, makeSafety: safety)
         }
         super.init()
         guard panel.responds(to: NSSelectorFromString("_setShouldAutoFlattenLayerTree:")),
