@@ -8,6 +8,7 @@ final class Shade: NSObject, CALayerDelegate {
     let frame: CGRect
     private let panel: NSPanel
     private let backdrop: CALayer
+    private let tintGroup = CALayer()
     private struct Gates {
         let threshold: AreaThreshold
         let enter: [NSObject]
@@ -173,7 +174,12 @@ final class Shade: NSObject, CALayerDelegate {
         panel.contentView = view
         layer.delegate = self
         configure(layer, scale: Self.samplingScale(threshold), track: true, filters: first.enter + [initial])
-        root.addSublayer(layer)
+        // Masking the filtered backdrop directly can darken the outer
+        // 128 px a second time on a 4K display. Clip the
+        // finished tint instead. Probes must still see the whole screen.
+        tintGroup.frame = localBounds
+        tintGroup.addSublayer(layer)
+        root.addSublayer(tintGroup)
         // Keep the macOS 27 initialization order tested on both displays.
         // Re-enable hosting after disabling flattening so the compositor
         // receives the live backdrop tree, even if hosting was already on.
@@ -196,7 +202,7 @@ final class Shade: NSObject, CALayerDelegate {
         focus?.stop()
         if focusEnabled && active {
             if focus == nil { focus = makeFocus() }
-            focus?.start(on: backdrop)
+            focus?.start(on: tintGroup)
         } else if !focusEnabled {
             focus = nil
         }

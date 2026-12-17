@@ -38,8 +38,8 @@ import ScreenCaptureKit
 
         func sample(_ config: SCStreamConfiguration, columns: [Int] = [100, 208, 240, 320], row: Int = 108) async throws -> [Int] {
             let shot = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
-            guard let image = shot.imageBuffer, CVPixelBufferGetWidth(image) == 384,
-                  CVPixelBufferGetHeight(image) == 216, CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+            guard let image = shot.imageBuffer, CVPixelBufferGetWidth(image) == config.width,
+                  CVPixelBufferGetHeight(image) == config.height, CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
                   CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { throw Failure.capture }
             defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
             guard let bytes = CVPixelBufferGetBaseAddress(image)?.assumingMemoryBound(to: UInt8.self)
@@ -64,6 +64,49 @@ import ScreenCaptureKit
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false
+        if CommandLine.arguments.contains("--edge") {
+            // Cropping the capture to the strip changes backdrop sampling
+            // and can hide the defect. Measure the full 4K composition.
+            config.width = 3840
+            config.height = 2160
+            for desk in desktops {
+                desk.extra.isHidden = true
+                desk.first.isHidden = true
+                desk.panel.orderFrontRegardless()
+            }
+            try await Task.sleep(for: .milliseconds(600))
+            var baseline = [Int]()
+            for desk in desktops {
+                let gray = try await desk.sample(config, columns: [100], row: 1080)[0]
+                guard (80...105).contains(gray) else { throw Failure.capture }
+                baseline.append(gray)
+            }
+            for desk in desktops {
+                desk.first.frame = CGRect(x: 1661, y: 0, width: 2179, height: 2024)
+                desk.first.isHidden = false
+            }
+            // The gradient appears only after the exterior is restored.
+            // A uniform full-screen shade is not a passing result.
+            var settled = [Int](repeating: 0, count: desktops.count)
+            for _ in 0..<30 {
+                try await Task.sleep(for: .milliseconds(200))
+                for (i, desk) in desktops.enumerated() {
+                    let row = try await desk.sample(config, columns: [100, 3500] + Array(3712..<3840), row: 1080)
+                    guard (120...145).contains(row[1]),
+                          row.dropFirst(2).allSatisfy({ abs($0 - row[1]) <= 2 }) else {
+                        print("Display", i, "reference", row[1], "edge", row.suffix(128).min() ?? -1)
+                        exit(1)
+                    }
+                    settled[i] = abs(row[0] - baseline[i]) <= 2 ? settled[i] + 1 : 0
+                }
+                if settled.allSatisfy({ $0 >= 3 }) {
+                    print("PASS uniform tint through the last 128 pixels on both displays")
+                    return
+                }
+            }
+            print("FAIL exterior did not recover on both displays")
+            exit(1)
+        }
         var rows = [[Int]]()
         if CommandLine.arguments.contains("--threshold") {
             // Start below the release threshold, approach from below,
