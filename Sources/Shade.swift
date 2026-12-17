@@ -172,7 +172,7 @@ final class Shade: NSObject, CALayerDelegate {
         view.wantsLayer = true
         panel.contentView = view
         layer.delegate = self
-        configure(layer, scale: 0.0625, track: true, filters: first.enter + [initial])
+        configure(layer, scale: Self.samplingScale(threshold), track: true, filters: first.enter + [initial])
         root.addSublayer(layer)
         // Keep the macOS 27 initialization order tested on both displays.
         // Re-enable hosting after disabling flattening so the compositor
@@ -203,11 +203,18 @@ final class Shade: NSObject, CALayerDelegate {
         CATransaction.commit()
     }
 
-    // Changing the start percentage is an explicit new decision. Keeping
-    // the old hold threshold would leave the display dim in the new band.
+    // At low area thresholds thin lines of ink can erase enough
+    // samples to delay protection on the very first frame. Sample
+    // every fourth pixel there, keeping the usual cost at 10% and up.
+    private static func samplingScale(_ threshold: AreaThreshold) -> Double {
+        threshold.percent < 10 ? 0.25 : 0.0625
+    }
+
+    // A new threshold must not retain dimming in the old hold band.
     func setThreshold(_ threshold: AreaThreshold) {
         guard let next = makeGates(threshold) else { return }
         gates = next
+        backdrop.setValue(Self.samplingScale(threshold), forKey: "scale")
         active = false
         updateFocus()
         applyFilters()

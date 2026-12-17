@@ -48,6 +48,15 @@ final class RectFocus: NSObject, CALayerDelegate {
     }
     private var layout = Layout.document
     private var panelGrid: Bool { layout != .document }
+    private enum ExteriorPass { case rim, firstEnd, oppositeEnd, middle }
+    private enum CompactFit {
+        case project(CGPoint, retry: Bool)
+        case fallback
+        case refining
+        case checking([CGRect], ExteriorPass)
+    }
+    private var compact: CompactFit?
+    private var oppositeEnds = [CGRect]()
     private var gridTemplate: CGRect?
     private var previous: CGRect?
     private var testingTemplate = false
@@ -109,6 +118,8 @@ final class RectFocus: NSObject, CALayerDelegate {
         checkIndex = 0
         pass = 0
         layout = .document
+        compact = nil
+        oppositeEnds.removeAll()
         gridTemplate = nil
         previous = nil
         unresolved = false
@@ -175,18 +186,37 @@ final class RectFocus: NSObject, CALayerDelegate {
             sensors = makeSensors(1, 1) + makeSensors(1, 0.0625)
         } else {
             let count = watchRow >= 0 ? watchCount + 1 : 4
-            sensors = makeSensors(count, samplingCorners ? 1 : [0.0625, 0.125, 0.5, 1][pass])
+            // The short cross sections need native samples to separate
+            // narrow white margins from ink. Keep monitoring inexpensive.
+            if case let .checking(strips, _) = compact {
+                sensors = makeSensors(strips.count, 1)
+            } else {
+                let native = samplingCorners || compact != nil
+                sensors = makeSensors(count, native ? 1 : [0.0625, 0.125, 0.5, 1][pass])
+            }
             if watchRow >= 0 { sensors += makeSensors(1, 1) }
         }
         pending = Set(sensors.indices)
         for (i, sensor) in sensors.enumerated() {
-            if samplingCorners {
+            if case let .checking(strips, _) = compact {
+                sensor.frame = strips[i]
+            } else if samplingCorners {
                 let r = frames[0]
                 let size = min(32 / scale, min(r.width, r.height) / 2)
                 sensor.frame = CGRect(x: i.isMultiple(of: 2) ? r.minX : r.maxX - size,
                                       y: i < 2 ? r.minY : r.maxY - size, width: size, height: size)
             } else if pass > 0 {
                 sensor.frame = fineStrip(i)
+            } else if case let .project(center, _) = compact {
+                // Measure from inside the paper, so a strip cannot miss
+                // both edges of a page narrower than a single scan cell.
+                let dx = 1.5 * w, dy = 1.5 * h
+                let strip = i < 2
+                    ? CGRect(x: i == 0 ? center.x - dx : center.x, y: center.y - h / 16,
+                             width: dx, height: h / 8)
+                    : CGRect(x: center.x - w / 16, y: i == 2 ? center.y - dy : center.y,
+                             width: w / 8, height: dy)
+                sensor.frame = strip.intersection(bounds).integral
             } else if frameIndex < frames.count {
                 // A cell can miss a thin strip of the document. Measure
                 // only the outer edges, away from neighboring corners.
@@ -274,7 +304,10 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
         // Group consecutive columns first. A bounding rectangle around
         // a whole L-shaped group would dim the participant in the gap.
-        let minimumShare: CGFloat = 0.23
+        // A sheet just above 5% centered on a grid crossing can
+        // split into four shares of 22.5%. Lower the seed threshold
+        // only if the normal scan would not yield any candidates.
+        let minimumShare: CGFloat = tiles.contains { $0 >= 0.23 } ? 0.23 : 0.20
         var spans = [(lo: Int, hi: Int, bottom: Int, top: Int)]()
         for row in 0..<rows {
             var col = 0
@@ -454,6 +487,43 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
     }
 
+    // With less than two cells of light, neither axis necessarily
+    // contains a full cell. Normalizing both profiles by their peak
+    // then overestimates the extent. Use the centroid only as a seed.
+    private func compactSeed() -> CGPoint? {
+        guard frames.count == 1, !panelGrid, tiles.reduce(0, +) < 2 else { return nil }
+        var center = CGPoint.zero
+        var weight: CGFloat = 0
+        // Ignore sparse text and icons: even a few votes far away
+        // can shift the cross sections past the narrow side of a page.
+        for (i, share) in tiles.enumerated() where share > 0.05 {
+            center.x += (CGFloat(i % Self.columns) + 0.5) * share
+            center.y += (CGFloat(i / Self.columns) + 0.5) * share
+            weight += share
+        }
+        guard weight > 0 else { return nil }
+        return CGPoint(x: center.x * bounds.width / (weight * CGFloat(Self.columns)),
+                       y: center.y * bounds.height / (weight * CGFloat(Self.rows)))
+    }
+
+    private func projectCompactFrame(retry: Bool) -> Bool {
+        let rect = CGRect(x: edges[0], y: edges[2], width: edges[1] - edges[0], height: edges[3] - edges[2])
+        let cellArea = bounds.width * bounds.height / CGFloat(tiles.count)
+        // A short, wide sheet can miss the weighted center. When the
+        // projection loses more than a fifth of the coarse votes, try
+        // once more from the midpoint of the perpendicular strip.
+        guard edges[1] > edges[0], edges[3] > edges[2],
+              rect.width * rect.height >= 0.8 * tiles.reduce(0, +) * cellArea else {
+            // A dark photograph can cover both strips. Preserve the
+            // full coarse bounds and use the usual edge search then.
+            compact = retry ? .fallback : .project(CGPoint(x: rect.midX, y: rect.midY), retry: true)
+            return false
+        }
+        compact = .refining
+        frames[frameIndex] = rect.insetBy(dx: -Self.horizontalMargin, dy: -Self.verticalMargin)
+        return true
+    }
+
     private func refine(_ index: Int) {
         // Only expand the internal search area. Never display that padding.
         // Never shrink an edge into a dark image inside the page.
@@ -474,7 +544,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         frames[index] = adjusted.insetBy(dx: -Self.horizontalMargin, dy: -Self.verticalMargin).integral
     }
 
-    // Only the last short strips run at native resolution. Sample
+    // Small sheets use native resolution throughout the fit. Sample
     // different parts of each side so a centered photo or a line of
     // text cannot by itself determine the final edge.
     private func fineStrip(_ i: Int) -> CGRect {
@@ -483,7 +553,15 @@ final class RectFocus: NSObject, CALayerDelegate {
         // either. Start wider there, then zoom down to 20 pixels.
         let portrait = box.height >= 0.9 * box.width
         let radius: CGFloat = [0, portrait ? min(420, box.width * 0.40) : 180, 56, 10 / scale][pass]
-        let axis = min(i < 2 ? bounds.width : bounds.height, max(0, estimates[i]))
+        // Ink can only shorten the projected distance. Shift the
+        // search outward to avoid measuring the same text twice.
+        let bias: CGFloat
+        if case .refining = compact {
+            bias = [0, radius * 0.40, 30, 0][pass]
+        } else {
+            bias = 0
+        }
+        let axis = min(i < 2 ? bounds.width : bounds.height, max(0, estimates[i] + (i.isMultiple(of: 2) ? -bias : bias)))
         let along = i < 2 ? box.height : box.width
         let length = min(along / 8, 64 / scale)
         let sideFraction: CGFloat = previous != nil ? 0.12 : (portrait ? 0.28 : 0.15)
@@ -539,9 +617,66 @@ final class RectFocus: NSObject, CALayerDelegate {
         estimates = [box.minX, box.maxX, box.minY, box.maxY]
     }
 
+    // Check the immediate rim first. Beyond it, a thin white band
+    // across a photo can be invisible in the full-display average.
+    // Look one scan cell farther, at opposite ends of the same side.
+    // Requiring both ends avoids treating a nearby button as a page.
+    private func exteriorCheck(_ frame: CGRect, near: Bool) -> CompactFit? {
+        let dx = near ? 4 / scale : bounds.width / CGFloat(Self.columns)
+        let dy = near ? 4 / scale : bounds.height / CGFloat(Self.rows)
+        // Keep the inner boundary on the measured physical pixel.
+        // Rounding the entire strip to points can include a white
+        // pixel on Retina, making a clean edge look like a leak.
+        let w = near ? frame.width : ceil(frame.width * scale / 4) / scale
+        let h = near ? frame.height : ceil(frame.height * scale / 4) / scale
+        let strips = [
+            CGRect(x: frame.minX - dx, y: frame.minY, width: dx, height: h),
+            CGRect(x: frame.maxX, y: frame.minY, width: dx, height: h),
+            CGRect(x: frame.minX, y: frame.minY - dy, width: w, height: dy),
+            CGRect(x: frame.minX, y: frame.maxY, width: w, height: dy),
+        ].map { $0.intersection(bounds) }.filter { !$0.isEmpty }
+        return strips.isEmpty ? nil : .checking(strips, near ? .rim : .firstEnd)
+    }
+
+    private func verifyExterior(_ strip: CGRect, pass: ExteriorPass, share: CGFloat, on backdrop: CALayer) {
+        // One uncovered pixel votes 25% in the rim. Farther out,
+        // a continuation may contribute only one luma step.
+        let bright = share > (pass == .rim ? 0.12 : 0.01)
+        if bright && (pass == .firstEnd || pass == .oppositeEnd) {
+            // Independent buttons can light both ends. A white band
+            // across a photograph should continue through the middle.
+            let r = frames[0]
+            let vertical = strip.maxX <= r.minX || strip.minX >= r.maxX
+            let dx = pass == .firstEnd ? r.maxX - strip.maxX : r.midX - strip.midX
+            let dy = pass == .firstEnd ? r.maxY - strip.maxY : r.midY - strip.midY
+            oppositeEnds.append(strip.offsetBy(dx: vertical ? 0 : dx, dy: vertical ? dy : 0))
+        }
+        let exposed = bright && (pass == .rim || pass == .middle)
+        guard exposed || pending.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if exposed {
+            rescan(backdrop)
+            return
+        }
+        if pass == .rim {
+            compact = exteriorCheck(frames[0], near: false)
+        } else {
+            let next: ExteriorPass = pass == .firstEnd ? .oppositeEnd : .middle
+            compact = oppositeEnds.isEmpty ? nil : .checking(oppositeEnds, next)
+            oppositeEnds.removeAll()
+        }
+        nextBatch()
+    }
+
     private func advanceEdgePass() {
         if pass == 0 {
-            refine(frameIndex)
+            if case let .project(_, retry) = compact {
+                guard projectCompactFrame(retry: retry) else { return }
+            } else {
+                refine(frameIndex)
+            }
             beginFit()
             return
         }
@@ -556,6 +691,7 @@ final class RectFocus: NSObject, CALayerDelegate {
                 let cell = frames[frameIndex]
                 gridTemplate = fitted.offsetBy(dx: -cell.minX, dy: -cell.minY)
             }
+            if compact != nil { compact = exteriorCheck(fitted, near: true) }
             frames[frameIndex] = fitted
             checks.append(contentsOf: pendingChecks)
         } else if previous != nil {
@@ -611,6 +747,12 @@ final class RectFocus: NSObject, CALayerDelegate {
             // A narrow band catches a one-pixel extension even when a
             // photo crosses most of an edge. A wider, less sensitive
             // band bridges larger jumps without dimming nearby buttons.
+            // A sheet can grow after the final edge sample but before
+            // the exterior baseline. Cover jumps too small for the
+            // coarse display guard without activating on a small icon.
+            if frames.count == 1 {
+                addPerimeter(frame, pixels: 192, threshold: 0.15)
+            }
             addPerimeter(frame, pixels: 64, threshold: 0.040)
             addPerimeter(frame, pixels: 10, threshold: 0.020)
             // Only round a corner when four independent samples
@@ -657,6 +799,11 @@ final class RectFocus: NSObject, CALayerDelegate {
     @objc func backdropLayer(_ layer: CALayer, didChangeLuma value: Double) {
         guard value.isFinite, let backdrop, let i = sensors.firstIndex(of: layer) else { return }
         let share = min(1, max(0, value / Double(AreaThreshold.vote)))
+        if case let .checking(strips, phase) = compact {
+            guard pending.remove(i) != nil else { return }
+            verifyExterior(strips[i], pass: phase, share: share, on: backdrop)
+            return
+        }
         if samplingCorners {
             guard pending.remove(i) != nil else { return }
             cornerShares.append(share)
@@ -758,7 +905,9 @@ final class RectFocus: NSObject, CALayerDelegate {
             // enough to distinguish paper from sparse controls.
             let outward = (i == 2 && r.maxY <= box.minY) || (i == 3 && r.minY >= box.maxY)
             let paper: CGFloat
-            if outward {
+            if case .project = compact {
+                paper = share
+            } else if outward {
                 paper = share >= 0.20 ? 1 : share
             } else {
                 paper = share < 0.20 ? 0.5 : min(1, share / 0.92)
@@ -782,6 +931,7 @@ final class RectFocus: NSObject, CALayerDelegate {
                     beginFit()
                 } else {
                     frames = rectangles(allowGrid: true)
+                    if let center = compactSeed() { compact = .project(center, retry: false) }
                     if panelGrid { beginFit() }
                 }
             }

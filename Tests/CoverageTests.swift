@@ -59,13 +59,13 @@ enum CoverageTests {
     }
 
     @MainActor
-    static func checkFocus() {
-        let bounds = CGRect(x: 0, y: 0, width: 3840, height: 2160)
+    static func checkFocus(scale: CGFloat) {
+        let bounds = CGRect(x: 0, y: 0, width: 3840 / scale, height: 2160 / scale)
         let root = CALayer()
         let tint = CALayer()
         root.addSublayer(tint)
         var sensors: [CALayer] { root.sublayers?.filter { $0 !== tint } ?? [] }
-        let focus = RectFocus(bounds: bounds, scale: 1, makeSensors: { count, _ in
+        let focus = RectFocus(bounds: bounds, scale: scale, makeSensors: { count, _ in
             (0..<count).map { _ in CALayer() }
         }, makeSafety: { _ in CALayer() })
 
@@ -106,6 +106,20 @@ enum CoverageTests {
             shape?.path?.contains(CGPoint(x: x, y: y)) == true
         }
 
+        // A one-pixel offset on Retina puts both edges between points.
+        // The exterior probes must not count a pixel inside the page.
+        if scale == 2 {
+            for x in [640.0, 640.5] {
+                for y in [252.0, 252.5] {
+                    let card = CGRect(x: x, y: y, width: 350, height: 330)
+                    scan([card])
+                    precondition(shape?.path?.boundingBoxOfPath == card)
+                    focus.stop()
+                }
+            }
+            return
+        }
+
         // The last pixel belongs to the page. Leave the first pixel
         // outside untouched. Keep square paper corners protected.
         let isolated = CGRect(x: 1660, y: 600, width: 1160, height: 960)
@@ -132,6 +146,86 @@ enum CoverageTests {
             respond([isolated.offsetBy(dx: 1, dy: 0)])
         }
         precondition(tint.mask == nil)
+        focus.stop()
+
+        // Near the 5% trigger, neither dimension has to fill a scan
+        // cell. Sliding the same sheet across cell seams must not
+        // turn the dark surround into a border or expose white strips.
+        for size in [CGSize(width: 700, height: 660), CGSize(width: 640, height: 720),
+                     CGSize(width: 1250, height: 380), CGSize(width: 480, height: 960)] {
+            for x in stride(from: 0, through: 640, by: 64) {
+                for y in stride(from: 0, through: 720, by: 72) {
+                    let page = CGRect(origin: CGPoint(x: x, y: y), size: size)
+                    scan([page])
+                    precondition(shape?.path?.boundingBoxOfPath == page)
+                    focus.stop()
+                }
+            }
+        }
+
+        // A centered photograph can hide the entire horizontal
+        // cross section, or most of both cross sections.
+        for (page, image) in [
+            (CGRect(x: 1280, y: 720, width: 700, height: 720),
+             CGRect(x: 1280, y: 1020, width: 700, height: 120)),
+            (CGRect(x: 1280, y: 720, width: 1280, height: 720),
+             CGRect(x: 1380, y: 930, width: 1080, height: 300))
+        ] {
+            let (bottom, rest) = page.divided(atDistance: image.minY - page.minY, from: .minYEdge)
+            let (top, band) = rest.divided(atDistance: page.maxY - image.maxY, from: .maxYEdge)
+            let left = band.divided(atDistance: image.minX - page.minX, from: .minXEdge).slice
+            let right = band.divided(atDistance: page.maxX - image.maxX, from: .maxXEdge).slice
+            scan([bottom, top, left, right].filter { !$0.isEmpty })
+            precondition(shape?.path?.boundingBoxOfPath == page)
+            focus.stop()
+        }
+
+        // A photo can leave a strip too thin for a display-wide
+        // measurement. Never reveal a rectangle that misses it.
+        for y in [1430, 1590] {
+            let caption = CGRect(x: 1280, y: y, width: 1280, height: 10)
+            focus.start(on: tint)
+            for _ in 0..<32 {
+                respond([CGRect(x: 1280, y: 720, width: 1280, height: 500), caption])
+                precondition(tint.mask == nil || contains(caption.midX, caption.midY))
+            }
+            focus.stop()
+        }
+
+        let card = CGRect(x: 1280, y: 504, width: 700, height: 660)
+        for y in [550, 750, 1200] {
+            scan([card, CGRect(x: 2160, y: y, width: 96, height: 64)])
+            precondition(shape?.path?.boundingBoxOfPath == card)
+            focus.stop()
+        }
+
+        // Sparse controls can overlap either the central projection
+        // or both ends without forming a continuous white band.
+        for (page, controls) in [
+            (card, [CGRect(x: 2160, y: 550, width: 96, height: 64),
+                    CGRect(x: 2450, y: 1080, width: 96, height: 64)]),
+            (CGRect(x: 1280, y: 890, width: 1250, height: 380),
+             [CGRect(x: 2660, y: 1048, width: 96, height: 64)]),
+            (CGRect(x: 930, y: 420, width: 700, height: 600), []),
+            (CGRect(x: 560, y: 560, width: 1440, height: 320), [])
+        ] {
+            scan([page] + controls)
+            precondition(shape?.path?.boundingBoxOfPath == page)
+            focus.stop()
+        }
+
+        // A second white strip can appear after the last edge sample
+        // but before the surrounding darkness is restored.
+        let wider = card.insetBy(dx: -12, dy: 0)
+        focus.start(on: tint)
+        var extended = false
+        for _ in 0..<40 where tint.mask == nil {
+            if sensors.contains(where: { $0.frame.width == 4 && $0.frame.height == card.height }) {
+                extended = true
+            }
+            respond([extended ? wider : card])
+        }
+        precondition(extended && shape?.path?.boundingBoxOfPath == wider)
         focus.stop()
 
         let offsetPage = CGRect(x: 780, y: 530, width: 1250, height: 970)
@@ -400,7 +494,8 @@ enum CoverageTests {
         checkBrightness()
         checkSettings()
         checkArea()
-        checkFocus()
+        checkFocus(scale: 1)
+        checkFocus(scale: 2)
         // The same in-between signal must retain either state. A bad
         // sample cannot change the threshold used on the next frame.
         var active = false
