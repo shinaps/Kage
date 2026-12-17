@@ -1,8 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// Only enable the filters on the tested macOS major version. The
-/// compositor reduces the backdrop to a single uniform tint. No pixel
+/// The compositor reduces the backdrop to a single uniform tint. No pixel
 /// buffers, images, or window lists are delivered to this process.
 @MainActor
 final class Shade: NSObject, CALayerDelegate {
@@ -16,8 +15,7 @@ final class Shade: NSObject, CALayerDelegate {
     private var active = false
 
     init?(screen: NSScreen, strength: Int) {
-        guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27,
-              let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+        guard let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
               let factory = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
         let layer = type.init()
         let make = NSSelectorFromString("filterWithType:")
@@ -25,11 +23,21 @@ final class Shade: NSObject, CALayerDelegate {
               ["setScale:", "setGroupName:", "setWindowServerAware:", "setUsesGlobalGroupNamespace:",
                "setReducesCaptureBitDepth:", "setTracksLuma:", "setAllowsFilteredLuma:", "setLumaUpdateRate:"]
                 .allSatisfy({ layer.responds(to: NSSelectorFromString($0)) }) else { return nil }
-        func filter(_ name: String) -> NSObject? {
-            factory.perform(make, with: name)?.takeUnretainedValue() as? NSObject
+        func filter(_ name: String, requiring keys: [String] = []) -> NSObject? {
+            guard let filter = factory.perform(make, with: name)?.takeUnretainedValue() as? NSObject
+            else { return nil }
+            // A filter can still exist after a private input was removed.
+            // KVC writes to unknown keys can raise Objective-C exceptions.
+            if keys.isEmpty { return filter }
+            let inputs = NSSelectorFromString("inputKeys")
+            guard filter.responds(to: inputs),
+                  let available = filter.perform(inputs)?.takeUnretainedValue() as? [String],
+                  keys.allSatisfy(available.contains) else { return nil }
+            return filter
         }
         func matrix(_ values: [Float], premultiplied: Bool = false) -> NSObject? {
-            guard let f = filter("colorMatrix") else { return nil }
+            guard let f = filter("colorMatrix", requiring: ["inputColorMatrix", "inputPremultipliedValues"])
+            else { return nil }
             let value = values.withUnsafeBytes {
                 NSValue(bytes: $0.baseAddress!, objCType: "{CAColorMatrix=ffffffffffffffffffff}")
             }
@@ -57,7 +65,7 @@ final class Shade: NSObject, CALayerDelegate {
               let average = filter("averageColor"),
               let on = tint(0.084), let keep = tint(0.069),
               let initial = intensity(strength),
-              let spread = filter("gaussianBlur") else { return nil }
+              let spread = filter("gaussianBlur", requiring: ["inputRadius", "inputNormalizeEdges"]) else { return nil }
         // averageColor alone leaves stale pixels outside a damaged rectangle.
         // Spread the already constant alpha to invalidate the far corners.
         // No document, text or control is blurred.
