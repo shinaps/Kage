@@ -15,21 +15,38 @@ import sys
 
 import qa
 
-PIXELS = ("center", "gray", "top", "bottom", "meeting", "meetingGray", "meetingBlack", "letters", "document")
+PIXELS = ("center", "gray", "top", "bottom", "meeting", "meetingGray", "meetingBlack", "letters", "document", "wake")
 CASES = PIXELS + qa.FOCUS_PHASES
 LOG = qa.OUT / "quick.jsonl"
 
 
-def analyze(rows):
-    if (len(rows) < 6 or any(len(row) != 6 or row[0] <= 0 or row[1] < 0 for row in rows)
+def analyze(rows, case=None):
+    if (not rows or any(len(row) != 6 or row[0] <= 0 or row[1] < 0 for row in rows)
             or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
         raise ValueError("missing or duplicate fixture frames")
+    if case == "wake" and [row[0] for row in rows] != list(range(1, 11)):
+        raise ValueError("did not observe both arrivals and releases on the second display")
     bad = [row for row in rows if row[1]]
+    if not bad and len(rows) < 6:
+        raise ValueError("not enough distinct fixture frames to pass")
     metrics = dict(frames=len(rows), bad_frames=len(bad))
     if bad:
-        _, errors, x, y, expected, actual = bad[0]
-        metrics.update(errors=errors, x=x, y=y, expected=expected, actual=actual)
+        frame, errors, x, y, expected, actual = bad[0]
+        metrics.update(first_bad_frame=frame, errors=errors, x=x, y=y, expected=expected, actual=actual)
     return metrics, not bad, rows
+
+
+def motion_result(trace, key):
+    samples = trace["times"]
+    if trace["stoppedEarly"] is False:
+        return qa.analyze_focus_pace(samples, quick_phase=key)
+    # Draining callbacks can add timestamps beyond the cutoff, even filling
+    # the gap that stopped the probe. A stopped trace can never certify fps.
+    if samples and samples[0] < 600 and samples == sorted(samples):
+        for a, b in zip(samples, samples[1:]):
+            if b > 600 and a < 1600 and b - a > 17:
+                return dict(first_gap_ms=b - a, at_ms=a, stopped_early=True), False, samples
+    raise ValueError("stopped before confirming the presentation gap")
 
 
 def pending(history, revision=None):
@@ -114,13 +131,16 @@ def run(args):
         print("tracked", list(dict.fromkeys(row["case"] for row in history)), "pending", pending(history))
         # Report real edit turnaround. Cached reruns and batch timings
         # would hide build costs or count a batch once for each case.
-        edits = [r["timing"]["total"] for r in history if r.get("mode") == "edit"
-                 and r.get("rebuilt") and r.get("batch") == 1 and "timing" in r][-20:]
-        if edits:
-            print(f"last {len(edits)} rebuilds: median {statistics.median(edits):.3f}s, "
-                  f"max {max(edits):.3f}s, within 5s {sum(t <= 5 for t in edits)}/{len(edits)}")
+        for mode in ("edit", "trial"):
+            elapsed = [r["timing"]["total"] for r in history if r.get("mode") == mode
+                       and r.get("rebuilt") and r.get("batch") == 1
+                       and (mode == "edit" or r.get("command") in (*CASES, "failed"))
+                       and "timing" in r][-20:]
+            if elapsed:
+                print(f"{mode} last {len(elapsed)} rebuilds: median {statistics.median(elapsed):.3f}s, "
+                      f"max {max(elapsed):.3f}s, within 5s {sum(t <= 5 for t in elapsed)}/{len(elapsed)}")
         return 0
-    if args.case in ("failed", "confirm", "gate", "pace") and not history:
+    if args.case == "failed" and not history:
         raise ValueError("no history, select a specific case first")
     failed = pending(history)
     if args.case == "failed" and not failed:
@@ -142,7 +162,11 @@ def run(args):
         raise ValueError("expected a separate focus-capable Kage bundle")
     stamp = revision(app)
     if args.case in ("confirm", "gate", "pace"):
+        # A clean checkout or a newly added fixture has no local history.
+        # Require all named reproductions before running continuous QA.
         keys = pending(history, stamp)
+        seen = {row["case"] for row in history}
+        keys.extend(case for case in CASES if case not in seen)
         if args.case == "pace" and not keys:
             return pace(app, stamp)
         if args.case in ("gate", "pace") or not keys:
@@ -174,10 +198,10 @@ def run(args):
             record(dict(entry, status="started"))
             before = time.monotonic()
             if key in PIXELS:
-                metrics, ok, rows = analyze(json.loads(qa.output(pixel_probe, key, timeout=5)))
+                metrics, ok, rows = analyze(json.loads(qa.output(pixel_probe, key, timeout=5)), key)
             else:
-                samples = json.loads(qa.output(pace_probe, key, pid, timeout=8))
-                metrics, ok, rows = qa.analyze_focus_pace(samples, quick_phase=key)
+                trace = json.loads(qa.output(pace_probe, key, pid, timeout=8))
+                metrics, ok, rows = motion_result(trace, key)
             measured = time.monotonic()
             check_settings()
             results.append(dict(entry, status="pass" if ok else "fail", metrics=metrics,
@@ -194,7 +218,7 @@ def run(args):
                   finish=end-measured, total=end-START)
     timing = {k: round(v, 3) for k, v in timing.items()}
     for result in results:
-        record(dict(result, timing=timing, batch=len(results)))
+        record(dict(result, timing=timing, batch=len(results), command=args.case))
         print(result["case"], stamp[:10], result["status"], result["metrics"], result["seconds"])
     print(mode, "built" if rebuilt else "ready", timing, "OVER 5s" if args.case != "confirm" and end-START > 5 else "")
     return int(not ok)

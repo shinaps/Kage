@@ -53,6 +53,16 @@ final class PresentationClock: @unchecked Sendable {
         }
     }
 
+    // A hint for the single-case runner only. The final timeline after
+    // draining callbacks decides whether the suspected gap was real.
+    func hasGap(since start: CFTimeInterval) -> Bool {
+        let snapshot = lock.withLock { times }.sorted()
+        let base = Int(start * 1000)
+        return zip(snapshot, snapshot.dropFirst()).contains { a, b in
+            b > base + 600 && a < base + 1600 && b - a > 17
+        }
+    }
+
     func finish() async throws -> [Int] {
         lock.withLock { running = false }
         try await Task.sleep(for: .milliseconds(120))

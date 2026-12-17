@@ -28,6 +28,21 @@ class QuickTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             qa.analyze_focus_pace(times)
 
+    def test_early_gap_can_only_reject_a_motion(self):
+        samples = [i * 1000 // 60 for i in range(102)]
+        self.assertTrue(quick.motion_result(dict(times=samples, stoppedEarly=False), "single")[1])
+        for dropped in (36, 65):
+            trace = samples[:dropped] + samples[dropped + 1:80]
+            metrics, passed, raw = quick.motion_result(dict(times=trace, stoppedEarly=True), "single")
+            self.assertFalse(passed)
+            self.assertEqual(metrics["at_ms"], samples[dropped - 1])
+            self.assertNotIn("single_fps", metrics)
+            self.assertEqual(raw, trace)
+        for incomplete in (samples[:80], samples[:20] + samples[21:80],
+                           samples[40:50] + samples[55:80], [0, 700, 300], samples):
+            with self.assertRaises(ValueError):
+                quick.motion_result(dict(times=incomplete, stoppedEarly=True), "single")
+
     def test_missing_repeated_and_one_bad_frame(self):
         rows = [[n, 0, -1, -1, 0, 0] for n in range(1, 7)]
         self.assertTrue(quick.analyze(rows)[1])
@@ -39,6 +54,20 @@ class QuickTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(metrics["bad_frames"], 1)
         self.assertEqual(metrics["x"], 4)
+        # A short run can disqualify a candidate but can never pass it.
+        for count in range(1, 6):
+            self.assertFalse(quick.analyze([[1, 1, 4, 8, 43, 18]] + rows[1:count])[1])
+
+    def test_wake_requires_every_transition_including_the_first_paper_frame(self):
+        rows = [[n, 0, -1, -1, 0, 0] for n in range(1, 11)]
+        self.assertTrue(quick.analyze(rows, "wake")[1])
+        for missing in range(len(rows)):
+            with self.assertRaises(ValueError):
+                quick.analyze(rows[:missing] + rows[missing + 1:], "wake")
+        rows[1] = [2, 4, 1319, 1100, 43, 18]
+        metrics, passed, _ = quick.analyze(rows, "wake")
+        self.assertFalse(passed)
+        self.assertEqual(metrics["first_bad_frame"], 2)
 
     def test_failure_history_and_build_identity(self):
         history = [dict(case="gray", status="fail", revision="old"),
@@ -53,6 +82,7 @@ class QuickTests(unittest.TestCase):
         history.append(dict(case="gray", status="pass", revision="old"))
         self.assertEqual(quick.pending(history, "new"), ["gray"])
 
+    @patch.object(quick, "CASES", ("top", "gray"))
     def test_confirm_stops_on_first_failure_and_does_not_retry_passes(self):
         with tempfile.TemporaryDirectory() as root, patch.object(quick, "LOG", Path(root)/"log"), \
              patch.object(quick, "revision", return_value="new"), patch.object(quick, "probe", return_value="probe"), \
@@ -61,8 +91,9 @@ class QuickTests(unittest.TestCase):
             def run(case):
                 return quick.run(SimpleNamespace(case=case, app=None, trial=False, edit=False))
 
-            with self.assertRaises(ValueError):
-                run("gate")
+            self.assertEqual(run("gate"), 1)
+            self.assertEqual(run("pace"), 1)
+            self.assertEqual(output.call_count, 0)
             quick.record(dict(case="gray", status="pass", revision="old"))
             quick.record(dict(case="top", status="fail", revision="new"))
             bad = [[i, 1, 23, 45, 43, 18] for i in range(1, 7)]
@@ -78,6 +109,10 @@ class QuickTests(unittest.TestCase):
             self.assertEqual(run("confirm"), 0)
             self.assertEqual(output.call_count, 3)
             self.assertEqual(run("gate"), 0)
+            with patch.object(quick, "CASES", ("top", "gray", "wake")):
+                self.assertEqual(run("gate"), 1)
+                self.assertEqual(run("pace"), 1)
+                self.assertEqual(output.call_count, 3)
 
     def test_continuous_failure_queues_only_the_failed_phase(self):
         times = [i * 1000 // 60 for i in range(720)]

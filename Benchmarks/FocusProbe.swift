@@ -3,7 +3,15 @@ import ScreenCaptureKit
 
 // Exercise a single reproducible failure. Only diagnostic numbers leave this process.
 private enum Fixture: String {
-    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document
+    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document, wake
+
+    // Two arrivals separated by darkness catch failures when rearming the
+    // second display. Hold the dark panel still before the first arrival.
+    static let wakeSequence = [false, true, true, true, false, false, true, true, true, false]
+
+    func showsPaper(_ tick: Int) -> Bool {
+        self != .wake || (tick > 0 && Self.wakeSequence[tick - 1])
+    }
 
     var background: (color: Int, green: Int)? {
         switch self {
@@ -23,7 +31,7 @@ private enum Fixture: String {
         }
     }
 
-    func measure(_ green: (Int, Int) -> Int) -> [Int] {
+    func measure(tick: Int, _ green: (Int, Int) -> Int) -> [Int] {
         // Calibrated green values in the full-display sRGB recording at
         // brightness 50%, area 5%. Allow the same conversion tolerances
         // as the full-length recordings, independent of this run's output.
@@ -36,7 +44,28 @@ private enum Fixture: String {
                 errors += 1
             }
         }
-        if self == .letters {
+        if self == .wake || self == .document {
+            // The ink can pass a paper-only test with no tint. Sample the
+            // heading mark and every line, including after dismissal.
+            let visible = showsPaper(tick)
+            func ink(_ x: Int, _ y: Int) { check(x, y, visible ? 50 : 43, visible ? 4 : 2) }
+            ink(1440, 794)
+            for i in 0..<8 {
+                ink(1530, 894 + 64 * i)
+                check(1530, 915 + 64 * i, visible ? 80 : 43, visible ? 5 : 2)
+            }
+        }
+        if self == .wake {
+            // On arrival the adjacent background must stay dark-mode gray
+            // while the edge and ink are already shaded in the same frame.
+            let visible = showsPaper(tick)
+            for (x, y) in [(1319, 1100), (2520, 1100), (1920, 729), (1920, 1430)] {
+                check(x, y, 43, 2)
+            }
+            for (x, y) in [(1320, 1100), (2519, 1100), (1920, 730), (1920, 1429)] {
+                check(x, y, visible ? paper : 43, visible ? tolerance : 2)
+            }
+        } else if self == .letters {
             // Identical headings near and far from the page must match
             // while moving. Verify that the text itself was presented.
             var heading = false
@@ -51,10 +80,6 @@ private enum Fixture: String {
             }
             if !heading { return [1, -1, -1, 255, 0] }
         } else if self == .document {
-            // The 0x64 ink is dark enough to pass a paper-only test
-            // without any tint. Check it separately against its shaded value.
-            check(1440, 794, 50, 4)
-            for i in 0..<8 { check(1530, 894 + 64 * i, 50, 4) }
             for x in 1320..<2520 {
                 check(x, 729, 43, 2)
                 check(x, 730, paper, tolerance)
@@ -116,7 +141,9 @@ private final class Board: NSView {
                                     withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: .bold),
                                                      .foregroundColor: color])
         }
-        if fixture == .letters {
+        if !fixture.showsPaper(tick) {
+            fill(bounds, 0x282c35)
+        } else if fixture == .letters {
             fill(bounds, 0x111111)
             let dx = Int(485 * sin(Double(tick) * 1.37))
             let gap = [1, 3, 5][tick % 3]
@@ -130,7 +157,7 @@ private final class Board: NSView {
             for k in 0..<8 {
                 text("Design notes  /  資料の共有  /  The quick brown fox", 1530 + dx, 680 + k * 86, 26, .black)
             }
-        } else if fixture == .document {
+        } else if fixture == .document || fixture == .wake {
             fill(bounds, 0x282c35)
             fill(CGRect(x: 1320, y: 730, width: 1200, height: 700), 0xffffff)
             fill(CGRect(x: 1416, y: 782, width: 72, height: 26), 0x646464)
@@ -185,12 +212,21 @@ private final class Reader: NSObject, SCStreamOutput, @unchecked Sendable {
         var tag = 0
         for bit in 0..<16 {
             let v = green(51, 123 + bit * 8)
-            if v > 120 { tag |= 1 << bit }
+            // Even a double tint must leave the arrival identifiable.
+            // The constant high byte separates the fixture from the desktop.
+            if v > 120 || (fixture == .wake && last > 0 && v > 5) { tag |= 1 << bit }
             else if v > 5 { return }
         }
+        if fixture == .wake && last > 0 && tag >> 8 != 0xa5 {
+            // A flash or blackout after the first marker makes the arrival
+            // unobservable. Do not substitute a later frame with the same ID.
+            last = Int.max
+            return
+        }
         guard tag >> 8 == 0xa5, tag & 255 > last else { return }
+        guard fixture != .wake || tag & 255 <= Fixture.wakeSequence.count else { return }
         last = tag & 255
-        rows.append([last] + fixture.measure(green))
+        rows.append([last] + fixture.measure(tick: last, green))
     }
 }
 
@@ -199,12 +235,15 @@ private final class Reader: NSObject, SCStreamOutput, @unchecked Sendable {
         NSApplication.shared.setActivationPolicy(.accessory)
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         guard let fixture = Fixture(rawValue: CommandLine.arguments.last ?? ""),
-              let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }),
-              display.width == 3840, display.height == 2160, NSScreen.screens.first?.backingScaleFactor == 1
+              let screen = fixture == .wake ? NSScreen.screens.dropFirst().first : NSScreen.screens.first,
+              let target = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
+              (target == CGMainDisplayID()) == (fixture != .wake),
+              let display = content.displays.first(where: { $0.displayID == target }),
+              display.width == 3840, display.height == 2160, screen.backingScaleFactor == 1
         else { throw CocoaError(.featureUnsupported) }
         let rect = CGRect(x: 0, y: 0, width: 3840, height: 2160)
-        let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.setFrame(rect, display: false)
+        let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.setFrame(screen.frame, display: false)
         panel.level = .floating
         panel.ignoresMouseEvents = true
         panel.hasShadow = false
@@ -229,11 +268,29 @@ private final class Reader: NSObject, SCStreamOutput, @unchecked Sendable {
         try await stream.startCapture()
         panel.orderFrontRegardless()
         defer { panel.orderOut(nil) }
-        for tick in 1...48 {
-            board.tick = tick
-            board.needsDisplay = true
-            try await Task.sleep(for: .milliseconds(17))
-            if reader.results().count >= 6 { break }
+        if fixture == .wake {
+            for tick in 1...Fixture.wakeSequence.count {
+                board.tick = tick
+                board.needsDisplay = true
+                let deadline = ContinuousClock.now + .milliseconds(450)
+                while reader.results().last?.first != tick && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(4))
+                }
+                guard reader.results().last?.first == tick else { break }
+                // Reproduce the transition seen about one second after
+                // the second display last changed, without a redraw timer.
+                if tick == 1 { try await Task.sleep(for: .milliseconds(1100)) }
+            }
+        } else {
+            for tick in 1...48 {
+                board.tick = tick
+                board.needsDisplay = true
+                try await Task.sleep(for: .milliseconds(17))
+                // A mismatch is final. A slow, broken compositor can
+                // otherwise spend seconds repeating the same bad frame.
+                let rows = reader.results()
+                if rows.count >= 6 || rows.contains(where: { $0[1] > 0 }) { break }
+            }
         }
         try await stream.stopCapture()
         print(String(decoding: try JSONEncoder().encode(reader.results()), as: UTF8.self))

@@ -114,7 +114,12 @@ import AppKit
         guard let layer = board.layer, let meter = PresentationClock(parent: layer) else { throw LoadError.inactive }
         // A focused run starts directly in the requested phase. Its cold
         // start cannot replace the continuous three-phase acceptance run.
+        struct Diagnostic: Encodable {
+            let times: [Int]
+            let stoppedEarly: Bool
+        }
         let phase = CommandLine.arguments.dropFirst().dropLast().first
+        var stoppedEarly = false
         let offset: Double
         switch phase {
         case nil, "single": offset = 0
@@ -128,6 +133,10 @@ import AppKit
         while true {
             let elapsed = CACurrentMediaTime() - start
             if elapsed >= (phase == nil ? 12 : 1.7) { break }
+            if phase != nil && elapsed > 0.6 && meter.hasGap(since: start) {
+                stoppedEarly = true
+                break
+            }
             let t = elapsed + offset
             if Int(t) > checked {
                 try verifyPanels()
@@ -145,7 +154,10 @@ import AppKit
         }
         let times = try await meter.finish().map { $0 - Int(start * 1000) }
         try verifyPanels()
-        print(String(decoding: try JSONEncoder().encode(times), as: UTF8.self))
+        let encoder = JSONEncoder()
+        let result = try phase == nil ? encoder.encode(times) :
+            encoder.encode(Diagnostic(times: times, stoppedEarly: stoppedEarly))
+        print(String(decoding: result, as: UTF8.self))
         #else
         let start = ProcessInfo.processInfo.systemUptime
         print("ready")
