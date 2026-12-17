@@ -1,5 +1,7 @@
 # Kage の開発ガイド
 
+[製品仕様と見本動画](docs/PRODUCT.md) に沿って実機で確認する。以下は実装方法を説明する。
+
 ## 自動調光の仕組み
 
 Apple シリコン搭載の Mac、macOS 27 以降が対象。各画面に透明なパネルを1枚置き、WindowServer の画面合成時に CABackdropLayer と CAFilter で明るい面の割合を推定する。画面収録に切り替わる経路はない。HDRや保護された映像は未保証。
