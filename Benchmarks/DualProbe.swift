@@ -81,8 +81,9 @@ import ScreenCaptureKit
                 guard (80...105).contains(gray) else { throw Failure.capture }
                 baseline.append(gray)
             }
+            let left = 1661
             for desk in desktops {
-                desk.first.frame = CGRect(x: 1661, y: 0, width: 2179, height: 2024)
+                desk.first.frame = CGRect(x: left, y: 0, width: config.width - left, height: 2024)
                 desk.first.isHidden = false
             }
             // The gradient appears only after the exterior is restored.
@@ -91,13 +92,18 @@ import ScreenCaptureKit
             for _ in 0..<30 {
                 try await Task.sleep(for: .milliseconds(200))
                 for (i, desk) in desktops.enumerated() {
-                    let row = try await desk.sample(config, columns: [100, 3500] + Array(3712..<3840), row: 1080)
-                    guard (120...145).contains(row[1]),
-                          row.dropFirst(2).allSatisfy({ abs($0 - row[1]) <= 2 }) else {
-                        print("Display", i, "reference", row[1], "edge", row.suffix(128).min() ?? -1)
+                    // A partial cell can leave only the first few pixels
+                    // white while the centre and the right edge look fine.
+                    let row = try await desk.sample(config, columns: Array(0..<config.width), row: 1080)
+                    let reference = row[3500]
+                    guard (120...145).contains(reference),
+                          row[left...].allSatisfy({ abs($0 - reference) <= 2 }) else {
+                        print("Display", i, "reference", reference, "first", row[left],
+                              "edge", row.suffix(128).min() ?? -1)
                         exit(1)
                     }
-                    settled[i] = abs(row[0] - baseline[i]) <= 2 ? settled[i] + 1 : 0
+                    let clear = row[..<left].allSatisfy { abs($0 - baseline[i]) <= 2 }
+                    settled[i] = clear ? settled[i] + 1 : 0
                 }
                 if settled.allSatisfy({ $0 >= 3 }) {
                     print("PASS uniform tint through the last 128 pixels on both displays")

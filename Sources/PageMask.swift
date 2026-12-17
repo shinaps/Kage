@@ -17,7 +17,9 @@ enum PageMask {
     static let rowWidth: [CGFloat] = [1, 2, 2]
     // The sweep must close a long line of ink but stop before a
     // 1,200 px participant and its two 40 px gutters (80 cells).
-    static let rowGrow: [CGFloat] = [-1, 2, -4, 8, -16, 31, -18]
+    // Keep the partially filled first cell until the local paper
+    // vote and native columns clip it to the actual left edge.
+    static let rowGrow: [CGFloat] = [-1, 2, -4, 8, -16, 31, -19]
     static let rowTrim: [CGFloat] = [-1, 2, -4, 8, -16, 24, -18]
     // Within a dense row, bridge small gaps between words while
     // keeping a dark tile clear even in a half-size meeting window.
@@ -73,6 +75,10 @@ enum PageMask {
         // cutoff keeps ink inside a page from opening holes in the tint.
         guard let binary = matrix(zeros + [0, 0, 0, 1000, -500], true),
               let rowInk = matrix(zeros + [-1000, 0, 0, 0, 740], true),
+              // A single pixel of paper can remain in a 16 px cell.
+              // In the half-cell sample, 7.5% separates that edge from
+              // the Lanczos fringe of the neighbouring meeting tile.
+              let localInk = matrix(zeros + [-1000, 0, 0, 0, 75], true),
               let ink = matrix(zeros + [-1000, 0, 0, 0, 340], true) else { return nil }
         // Keep a guard cell around the mask so the phase shift can
         // recover the first pixels without copying a neighbouring vote.
@@ -153,7 +159,7 @@ enum PageMask {
                 guard let alignText = filter("chromaticAberration", ["inputRedOffset", "inputExtendEdges"]) else { return nil }
                 alignText.setValue(NSValue(point: CGPoint(x: 0.5 / scale, y: phase)), forKey: "inputRedOffset")
                 alignText.setValue(true, forKey: "inputExtendEdges")
-                let face = probe([material, down, gray, alignText, ink], 1)
+                let face = probe([material, down, gray, alignText, localInk], 1)
                 face.frame = padded
                 var text = CALayer()
                 text.frame = grid
