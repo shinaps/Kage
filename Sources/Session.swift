@@ -63,14 +63,13 @@ final class Session: NSObject, ObservableObject {
             guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
                   next[id] == nil else { continue }
             if let existing = shades.removeValue(forKey: id) {
-                if existing.frame == screen.frame {
+                if existing.frame == screen.frame && existing.backingScale == screen.backingScaleFactor {
                     next[id] = existing
                     continue
                 }
                 existing.close()
             }
-            next[id] = Shade(screen: screen, strength: strength, threshold: threshold)
-            next[id]?.setFocus(focusEnabled)
+            next[id] = Shade(screen: screen, strength: strength, threshold: threshold, focusEnabled: focusEnabled)
         }
         for shade in shades.values { shade.close() }
         shades = next
