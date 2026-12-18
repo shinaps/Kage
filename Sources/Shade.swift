@@ -121,22 +121,21 @@ final class Shade: NSObject, CALayerDelegate {
             guard let gray = matrix(weight + weight + weight + white, premultiplied: true),
                 let clear = matrix([Float](repeating: 0, count: 20), premultiplied: true)
             else { return nil }
-            @MainActor func sensors(_ count: Int, _ scale: Double) -> [CALayer] {
-                (0..<count).map { _ in probe([paper, gray, average, clear], scale: scale, track: true) }
+            @MainActor func sensor(_ scale: Double) -> CALayer {
+                probe([paper, gray, average, clear], scale: scale, track: true)
             }
             // During a jump the compositor can cover a newly bright
             // section before the next asynchronous luma callback.
-            @MainActor func safety(_ fraction: CGFloat, _ native: Bool) -> CALayer? {
+            @MainActor func safety(_ fraction: CGFloat, _ scale: Double) -> CALayer? {
                 guard let limit = tint(Float(fraction) * AreaThreshold.vote) else { return nil }
-                // The larger zones only need a yes/no vote.
-                // A display-sized spread dilutes a one-column change
-                // on tiny strips. Only the damaged straight band needs
-                // protection until its boundary probe replaces the mask.
-                if native { return probe([paper, gray, average, limit], scale: 1) }
-                return probe([paper, gray, average, limit, spread], scale: 0.125)
+                // Protect newly damaged pixels immediately. Expanding damage
+                // beyond the guard forces WindowServer to keep redrawing
+                // even a stationary desktop. Only the global gate needs
+                // to invalidate distant corners when its state changes.
+                return probe([paper, gray, average, limit], scale: scale)
             }
             return RectFocus(bounds: localBounds, scale: screen.backingScaleFactor,
-                             makeSensors: sensors, makeSafety: safety)
+                             makeSensor: sensor, makeSafety: safety)
         }
         super.init()
         guard panel.responds(to: NSSelectorFromString("_setShouldAutoFlattenLayerTree:")),

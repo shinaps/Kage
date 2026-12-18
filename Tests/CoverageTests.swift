@@ -111,6 +111,20 @@ enum CoverageTests {
             precondition(onNeighbor.isEmpty && onPane.isEmpty)
         }
         precondition(PageLayout(bounds: expanded).outside(support + [pane, neighbor]).isEmpty)
+        for width in 16...1024 {
+            for zone in [rect(0, 0, width, 1800), rect(0, 0, 1800, width)] {
+                let factor = PageLayout.guardScale(zone)
+                let short = min(zone.width, zone.height)
+                precondition(factor * short >= min(short, 64))
+                precondition(factor <= 1 && (factor == 0.125 || factor * short < 128))
+            }
+        }
+        let quantum = 1 / (64 * Double(AreaThreshold.vote))
+        let large = rect(1590, 160, 2250, 1700)
+        let margin = rect(0, 160, 140, 1700)
+        precondition(layout.guardLimit(large, share: 0) < quantum)
+        precondition(layout.guardLimit(margin, share: 0) > quantum)
+        precondition(layout.guardLimit(large, share: quantum) > 2 * quantum)
         let overlap = layout.outside([rect(0, 0, 1200, 900), rect(600, 0, 1200, 900)])
         precondition(overlap.reduce(0) { $0 + area($1) } == area(bounds) - area(rect(0, 0, 1800, 900)))
     }

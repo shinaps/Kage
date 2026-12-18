@@ -66,6 +66,72 @@ import ScreenCaptureKit
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false
+        if CommandLine.arguments.contains("--gap") {
+            config.width = 3840
+            config.height = 2160
+            let desk = desktops[0]
+            for screen in desktops {
+                screen.first.isHidden = true
+                screen.extra.isHidden = true
+                screen.panel.orderFrontRegardless()
+            }
+            try await Task.sleep(for: .milliseconds(500))
+            let columns = Array(0..<3840)
+            let dark = try await desk.sample(config, columns: [100], row: 1080)[0]
+            guard (80...105).contains(dark) else { throw Failure.capture }
+            let page = 140..<1590
+            // Only the background may take time to recover. Check the
+            // entire sheet even when the first margin is still dimmed.
+            func verify(_ row: [Int], extra: Range<Int> = 0..<0) -> Bool {
+                var restored = true
+                for x in columns {
+                    if page.contains(x) || extra.contains(x) {
+                        guard (120...145).contains(row[x]) else {
+                            print("FAIL uncovered or doubled", page, extra, x, row[x])
+                            exit(1)
+                        }
+                    } else if abs(row[x] - dark) > 2 { restored = false }
+                }
+                return restored
+            }
+            let start = CACurrentMediaTime()
+            desk.first.frame = CGRect(x: page.lowerBound, y: 160, width: page.count, height: 1700)
+            desk.first.isHidden = false
+            var elapsed = 0
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(120))
+                let row = try await desk.sample(config, columns: columns, row: 1080)
+                if verify(row) {
+                    elapsed = Int((CACurrentMediaTime() - start) * 1000)
+                    break
+                }
+            }
+            guard elapsed > 0 else { print("FAIL exterior"); exit(1) }
+            print("Settled in ms", elapsed)
+            // An independent page can shrink to a thin white strip
+            // before the first layout search after its arrival finishes.
+            for r in [2500..<3420, 1970..<3160, 2120..<2180, 2450..<3240, 0..<0] {
+                desk.extra.frame = CGRect(x: r.lowerBound, y: 260, width: r.count, height: 1500)
+                desk.extra.isHidden = r.isEmpty
+                for _ in 0..<2 {
+                    try await Task.sleep(for: .milliseconds(60))
+                    let row = try await desk.sample(config, columns: columns, row: 1080)
+                    _ = verify(row, extra: r)
+                }
+            }
+            var settled = 0
+            for tick in 0..<38 {
+                try await Task.sleep(for: .milliseconds(150))
+                let row = try await desk.sample(config, columns: columns, row: 1080)
+                settled = verify(row) ? settled + 1 : 0
+                if settled == 3 {
+                    print("PASS restored margin after second sheet", tick)
+                    return
+                }
+            }
+            print("FAIL residue")
+            exit(1)
+        }
         if CommandLine.arguments.contains("--focus") {
             config.width = 3840
             config.height = 2160

@@ -442,12 +442,13 @@ def exclusive():
         yield
 
 
-def performance(pid, *, mixed=False):
+def performance(pid, *, mixed=False, settled=False):
     exe = build("Load", ["Benchmarks/Load.swift"], True)
     ws = output("pgrep", "-x", "WindowServer")
     samples = []
     energy = gpu_counter()
-    command = [exe] + (["--mixed"] if mixed else []) + [pid or "--without-kage"]
+    options = ["--mixed"] if mixed else ["--settled"] if settled else []
+    command = [exe, *options, pid or "--without-kage"]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
         try:
             if proc.stdout.readline().strip() != "ready":
@@ -473,16 +474,18 @@ def performance(pid, *, mixed=False):
         finally:
             if proc.poll() is None:
                 proc.terminate()
-    return summarize_load(samples, bool(pid), mixed=mixed)
+    return summarize_load(samples, bool(pid), mixed=mixed, settled=settled)
 
 
-def summarize_load(samples, running, *, mixed=False):
+def summarize_load(samples, running, *, mixed=False, settled=False):
     metrics = {}
     ok = True
     if running:
         metrics["peak_mib"] = round(max(s[2] for s in samples), 2)
         ok = metrics["peak_mib"] <= 80
     labels = ["idle", "dark", "mixed", "partial"] if mixed else ["still", "scroll", "move", "tiny"]
+    if settled:
+        labels.insert(1, "settled")
     for i, label in enumerate(labels):
         phase = [r for r in samples if 0.4 < r[0] - i * 5 < 4.9]
         if len(phase) < 8 or phase[-1][0] - phase[0][0] < 3:
@@ -495,7 +498,7 @@ def summarize_load(samples, running, *, mixed=False):
         metrics[label + "_gpu"] = statistics.median(r[4] for r in phase)
         metrics[label + "_gpu_watts"] = average_watts(phase)
         if running:
-            ok &= metrics[label + "_cpu"] <= (1 if i == 0 else 3)
+            ok &= metrics[label + "_cpu"] <= (1 if i == 0 or label == "settled" else 3)
     return metrics, ok, samples
 
 
@@ -540,13 +543,15 @@ def main():
     parser.add_argument("mode", nargs="?", default="dual",
                         choices=["focus-pace", "switch", "appearance", "pace", "burst", "dual", "threshold", "perf", "pair", "cycle", "trial"])
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--mixed", action="store_true", help="measure dark, mixed and small surfaces")
+    scenes = parser.add_mutually_exclusive_group()
+    scenes.add_argument("--settled", action="store_true", help="measure another five seconds without movement")
+    scenes.add_argument("--mixed", action="store_true", help="measure dark, mixed and small surfaces")
     parser.add_argument("--load", action="store_true", help="include dual-screen load in cycle")
     args = parser.parse_args()
     if args.load and args.mode not in ("cycle", "trial"):
         parser.error("--load is only valid with cycle or trial")
-    if args.mixed and args.mode not in ("perf", "pair") and not args.load:
-        parser.error("--mixed requires perf, pair or --load")
+    if (args.mixed or args.settled) and args.mode not in ("perf", "pair") and not args.load:
+        parser.error("--mixed or --settled requires perf, pair or --load")
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     os.chdir(ROOT)
@@ -560,6 +565,8 @@ def run(args):
     suite = digest(sorted(Path("Benchmarks").glob("*.swift")) + ["qa.py", "Benchmarks/gpu_energy.py"])
     def measure(mode, app=APP, brightness=40):
         name = "perf-mixed" if mode == "perf" and args.mixed else mode
+        if mode == "perf" and args.settled:
+            name = "perf-settled"
         previous = OUT / (name + ".json")
         started = time.monotonic()
         binary = None
@@ -577,7 +584,7 @@ def run(args):
                             True, flags=("-D", "FOCUS_PACE"))
                 metrics, ok, samples = analyze_focus_pace(json.loads(output(exe, pid, timeout=30)))
             elif mode == "perf":
-                metrics, ok, samples = performance(pid, mixed=args.mixed)
+                metrics, ok, samples = performance(pid, mixed=args.mixed, settled=args.settled)
             elif mode in ("dual", "threshold"):
                 exe = build("DualProbe", ["Benchmarks/DualProbe.swift"], True)
                 if mode == "threshold":
@@ -603,6 +610,7 @@ def run(args):
         record["focusEnabled"] = focus
         if mode == "perf":
             record["mixed"] = args.mixed
+            record["settled"] = args.settled
         print("PASS" if ok else "FAIL", mode, (binary or source)[:10], record["seconds"], "s", metrics)
         if previous.exists():
             old = json.loads(previous.read_text())
@@ -630,7 +638,7 @@ def run(args):
                 if args.mode == "perf":
                     continue
                 with trial(baseline=True, brightness=brightness):
-                    off, _, raw = performance(None, mixed=args.mixed)
+                    off, _, raw = performance(None, mixed=args.mixed, settled=args.settled)
                 if installed(brightness=brightness, area=on["brightAreaPercent"],
                              focus=on["focusEnabled"])[1] != on["binary"]:
                     raise ValueError("installed Kage changed during comparison")

@@ -159,15 +159,19 @@ import AppKit
             encoder.encode(Diagnostic(times: times, stoppedEarly: stoppedEarly))
         print(String(decoding: result, as: UTF8.self))
         #else
+        // Keep the first page still for another five seconds so the
+        // cost of locating it can be separated from ongoing compositing.
+        let hold: Double = CommandLine.arguments.contains("--settled") ? 5 : 0
         let start = ProcessInfo.processInfo.systemUptime
         print("ready")
         fflush(nil)
         var checked = -1
         while true {
-            let t = ProcessInfo.processInfo.systemUptime - start
-            if Int(t) > checked {
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let t = elapsed - hold
+            if Int(elapsed) > checked {
                 try verifyPanels()
-                checked = Int(t)
+                checked = Int(elapsed)
             }
             if t >= 20 { break }
             for (index, sheet) in sheets.enumerated() {

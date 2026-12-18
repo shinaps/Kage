@@ -7,8 +7,8 @@ import QuartzCore
 final class RectFocus: NSObject, CALayerDelegate {
     private let layout: PageLayout
     private let scale: CGFloat
-    private let makeSensors: (Int, Double) -> [CALayer]
-    private let makeSafety: (CGFloat, Bool) -> CALayer?
+    private let makeSensor: (Double) -> CALayer
+    private let makeSafety: (CGFloat, Double) -> CALayer?
     private weak var target: CALayer?
     private var sensors = [CALayer]()
     private var readings = [Double?]()
@@ -25,13 +25,13 @@ final class RectFocus: NSObject, CALayerDelegate {
     private var idle: Task<Void, Never>?
 
     init(
-        bounds: CGRect, scale: CGFloat, makeSensors: @escaping (Int, Double) -> [CALayer],
-        makeSafety: @escaping (CGFloat, Bool) -> CALayer?
+        bounds: CGRect, scale: CGFloat, makeSensor: @escaping (Double) -> CALayer,
+        makeSafety: @escaping (CGFloat, Double) -> CALayer?
     ) {
         layout = PageLayout(
             bounds: CGRect(origin: .zero, size: CGSize(width: bounds.width * scale, height: bounds.height * scale)))
         self.scale = scale
-        self.makeSensors = makeSensors
+        self.makeSensor = makeSensor
         self.makeSafety = makeSafety
         super.init()
     }
@@ -100,12 +100,12 @@ final class RectFocus: NSObject, CALayerDelegate {
         reply?.resume(returning: nil)
     }
 
-    private func observe(_ zones: [CGRect], scale: Double) {
+    private func observe(_ zones: [CGRect], scale: Double?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         readings = [Double?](repeating: nil, count: zones.count)
-        sensors = makeSensors(zones.count, scale)
+        sensors = zones.map { makeSensor(scale ?? PageLayout.guardScale($0)) }
         for (zone, layer) in zip(zones, sensors) {
             layer.frame = points(zone)
             layer.delegate = self
@@ -113,7 +113,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
     }
 
-    private func sample(_ zones: [CGRect], scale: Double) async -> [Double]? {
+    private func sample(_ zones: [CGRect], scale: Double?) async -> [Double]? {
         // macOS can omit initial callbacks above four concurrent probes.
         // Bound each wait so a lost callback cannot strand a full shade.
         var result = [Double]()
@@ -142,7 +142,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         let vote = min(1, max(0, value / Double(AreaThreshold.vote)))
         if !monitors.isEmpty {
             if checkingGaps {
-                if vote > monitors[index] + 0.035 { scan(protect: true) }
+                if vote > monitors[index] { scan(protect: true) }
                 return
             }
             // A clipped strip on the physical display boundary
@@ -167,7 +167,7 @@ final class RectFocus: NSObject, CALayerDelegate {
     // With more than four simultaneous sensors the last strips may
     // receive a change several seconds late. Alternate measured sets
     // only on multi-page displays. One page keeps its probes untouched.
-    private func watch(_ strips: [CGRect], votes: [Double], gaps: [CGRect], shares: [Double]) {
+    private func watch(_ strips: [CGRect], votes: [Double], gaps: [CGRect], limits: [Double]) {
         checkingGaps = false
         monitors = Array(votes.suffix(4))
         guard strips.count > 4 else { return }
@@ -180,13 +180,38 @@ final class RectFocus: NSObject, CALayerDelegate {
                 self.checkingGaps = offset >= strips.count
                 let base = self.checkingGaps ? offset - strips.count : offset
                 let areas = self.checkingGaps ? gaps : strips
-                let reference = self.checkingGaps ? shares : votes
+                let reference = self.checkingGaps ? limits : votes
                 let batch = base..<min(base + 4, areas.count)
                 self.monitors = Array(reference[batch])
-                self.observe(Array(areas[batch]), scale: self.checkingGaps ? 0.125 : 1)
+                self.observe(Array(areas[batch]), scale: self.checkingGaps ? nil : 1)
                 offset += batch.count
                 if offset == strips.count + gaps.count { offset = 0 }
             }
+        }
+    }
+
+    // A moving window can keep exactly the same total bright area.
+    // After it leaves a fitted frame, compare the four outer thirds using
+    // one set of probes, instead of rebuilding a succession of edge
+    // searches against different positions. Bound the wait for videos.
+    private func waitForMotion() async {
+        let b = layout.bounds
+        let zones = PageEdges.edges.map { edge in
+            let size = edge == .minXEdge || edge == .maxXEdge ? b.width : b.height
+            return b.divided(atDistance: ceil(size / 3), from: edge).slice
+        }
+        guard var prior = await sample(zones, scale: 0.0625) else { return }
+        // A luma notification may arrive a quarter-second apart. Require
+        // two quiet intervals, including at the start of a slow drag.
+        var moving = true
+        for _ in 0..<30 {
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            let next = readings.compactMap { $0 }
+            let changed = zip(prior, next).contains { abs($0 - $1) > 0.035 }
+            if !moving && !changed { return }
+            moving = changed
+            prior = next
         }
     }
 
@@ -196,6 +221,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         idle?.cancel()
         idle = nil
         clear()
+        let moved = protect && !pages.isEmpty
         if protect {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -205,6 +231,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         }
         search = Task { [weak self] in
             guard let self else { return }
+            if moved { await self.waitForMotion() }
             var delay = 180
             while !Task.isCancelled {
                 if await self.locate() { return }
@@ -299,7 +326,7 @@ final class RectFocus: NSObject, CALayerDelegate {
         guard !found.isEmpty else { return false }
         let gaps = layout.outside(found).filter { min($0.width, $0.height) >= 16 }
             .sorted { $0.width * $0.height > $1.width * $1.height }
-        guard let shares = await sample(gaps, scale: 0.125), !Task.isCancelled else { return false }
+        guard let shares = await sample(gaps, scale: nil), !Task.isCancelled else { return false }
         // A page can move in the middle of a scan. Never teach the
         // outside guard that a newly uncovered sheet is normal.
         let area = layout.bounds.width * layout.bounds.height
@@ -315,8 +342,9 @@ final class RectFocus: NSObject, CALayerDelegate {
             }
         }
         guard let votes = await sample(strips, scale: 1), !Task.isCancelled else { return false }
-        watch(strips, votes: votes, gaps: gaps, shares: shares)
-        paint(found, gaps: gaps, shares: shares)
+        let limits = zip(gaps, shares).map { layout.guardLimit($0, share: $1) }
+        watch(strips, votes: votes, gaps: gaps, limits: limits)
+        paint(found, gaps: gaps, limits: limits)
         baseline = current
         search = nil
         // A resize can finish between measuring an edge and installing
@@ -325,21 +353,21 @@ final class RectFocus: NSObject, CALayerDelegate {
         return true
     }
 
-    private func paint(_ frames: [CGRect], gaps: [CGRect], shares: [Double]) {
+    private func paint(_ frames: [CGRect], gaps: [CGRect], limits: [Double]) {
         guard let target else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let mask = CALayer()
         mask.frame = target.bounds
-        for (gap, share) in zip(gaps, shares) {
-            if let guardLayer = makeSafety(share + 0.035, false) {
+        for (gap, limit) in zip(gaps, limits) {
+            if let guardLayer = makeSafety(limit, PageLayout.guardScale(gap)) {
                 guardLayer.frame = points(gap)
                 mask.addSublayer(guardLayer)
             }
         }
         for (edge, limit) in layout.protectionBands(frames) {
-            guard let guardLayer = makeSafety(limit, true) else { continue }
+            guard let guardLayer = makeSafety(limit, 1) else { continue }
             guardLayer.frame = points(edge)
             mask.addSublayer(guardLayer)
         }

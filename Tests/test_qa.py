@@ -234,7 +234,7 @@ class LoadVerdict(unittest.TestCase):
 
     @patch.object(qa, "focus_mode", return_value="optional")
     def test_performance_delta_requires_same_area_and_focus(self, _mode):
-        args = qa.argparse.Namespace(mode="perf", mixed=True, repeat=1)
+        args = qa.argparse.Namespace(mode="perf", mixed=True, settled=False, repeat=1)
         settings = {"strength": 60}
         with tempfile.TemporaryDirectory() as tmp, patch.object(qa, "OUT", Path(tmp)), \
              patch.object(qa, "preferences", return_value=settings), \
@@ -262,6 +262,17 @@ class LoadVerdict(unittest.TestCase):
             self.assertEqual(on[phase + "_gpu_watts"], 2.25)
             self.assertEqual(off[phase + "_gpu_watts"], 2.25)
             self.assertEqual(off[phase + "_windowserver"], 25)
+
+    def test_settled_separates_initial_search_and_still_frame(self):
+        rows = [[t, t / 200 + max(0, min(5, t - 5)) / 100, 61, t / 4, 77, 123 + 2.25 * t]
+                for t in (i / 4 for i in range(100))]
+        metrics, ok, _ = qa.summarize_load(rows, True, settled=True)
+        self.assertFalse(ok)
+        self.assertEqual(metrics["still_cpu"], 0.5)
+        self.assertEqual(metrics["settled_cpu"], 1.5)
+        self.assertEqual(metrics["scroll_cpu"], 0.5)
+        with self.assertRaises(ValueError):
+            qa.summarize_load(self.rows, True, settled=True)
 
     def test_mixed_covers_all_four_phases(self):
         metrics, ok, _ = qa.summarize_load(self.rows, True, mixed=True)

@@ -195,6 +195,25 @@ struct PageLayout {
         }
     }
 
+    // A partial sample on the short axis can trip an entire narrow
+    // margin. Keep at least 64 samples there (or every physical pixel).
+    // Both the baseline probe and the live guard use the same grid.
+    static func guardScale(_ zone: CGRect) -> Double {
+        let span = min(zone.width, zone.height)
+        if span >= 512 { return 0.125 }
+        if span >= 256 { return 0.25 }
+        if span >= 128 { return 0.5 }
+        return 1
+    }
+
+    func guardLimit(_ zone: CGRect, share: Double) -> Double {
+        // A single luma step in a large empty panel can already be
+        // nearly 1% of the display. On busy or smaller panels keep a
+        // second step of headroom so changing captions do not flash.
+        let large = zone.width * zone.height >= bounds.width * bounds.height / 3
+        return share + (large && share == 0 ? 0.015 : 0.035)
+    }
+
     /// Protect the first column even when it is half photo. The next
     /// 12px catch a small scroll (1/12 > 6%). Horizontal bands include
     /// both corners so diagonal motion cannot expose a white square.

@@ -101,10 +101,18 @@ final class Kage: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 private struct MenuView: View {
     @ObservedObject var session: Session
+
+    private var title: String {
+        guard Bundle.main.object(forInfoDictionaryKey: "KagePreview") as? Bool == true,
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        else { return "Kage" }
+        return "Kage 試作 \(build)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Kage", systemImage: "circle.lefthalf.filled").font(.title2.bold())
+                Label(title, systemImage: "circle.lefthalf.filled").font(.title2.bold())
                 Spacer()
                 Button(session.running ? "一時停止" : "再開") { session.toggle() }
             }
