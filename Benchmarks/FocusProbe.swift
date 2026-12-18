@@ -65,9 +65,27 @@ private struct Portrait {
     }
 }
 
+// A 16 px paper margin can straddle two cells. The adjacent gray
+// participants also have paper above and below, so column evidence
+// alone cannot keep them clear when recovering a partial cell.
+private struct Rails {
+    let page: CGRect
+    let participants: [CGRect]
+    var photo: CGRect { page.insetBy(dx: 16, dy: 260) }
+
+    init(_ tick: Int) {
+        let phase = tick - 1
+        let sheet = CGRect(x: 1312 + phase, y: 733 + phase, width: 1200, height: 700)
+        page = sheet
+        participants = [-1000, 1240].map {
+            CGRect(x: sheet.minX + CGFloat($0), y: sheet.minY, width: 960, height: sheet.height)
+        }
+    }
+}
+
 // Exercise a single reproducible failure. Only diagnostic numbers leave this process.
 private enum Fixture: String {
-    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document, motion, layout, panels, widths, gutter, portrait, wake
+    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document, motion, layout, panels, widths, rails, gutter, portrait, wake
 
     // Two arrivals separated by darkness catch failures when rearming the
     // second display. Hold the dark panel still before the first arrival.
@@ -76,7 +94,7 @@ private enum Fixture: String {
     func showsPaper(_ tick: Int) -> Bool {
         switch self {
         case .wake: tick > 0 && Self.wakeSequence[tick - 1]
-        case .motion, .layout, .panels, .widths, .gutter, .portrait: tick > 0
+        case .motion, .layout, .panels, .widths, .rails, .gutter, .portrait: tick > 0
         default: true
         }
     }
@@ -146,7 +164,7 @@ private enum Fixture: String {
         case .gutter: 7
         case .layout: 21
         case .panels, .widths: 19
-        case .portrait: 16
+        case .portrait, .rails: 16
         default: nil
         }
     }
@@ -207,6 +225,21 @@ private enum Fixture: String {
         }
         if self == .portrait {
             Portrait(tick).measure(check)
+        } else if self == .rails {
+            let scene = Rails(tick)
+            let page = scene.page, photo = scene.photo
+            for y in Int(page.minY)..<Int(page.maxY) {
+                for x in Int(page.minX)..<Int(page.maxX) {
+                    check(x, y, photo.contains(CGPoint(x: x, y: y)) ? 42 : paper, tolerance)
+                }
+                for dx in 0..<40 {
+                    check(Int(page.minX) - 1 - dx, y, 43, 2)
+                    check(Int(page.maxX) + dx, y, 43, 2)
+                }
+                for tile in scene.participants {
+                    for x in Int(tile.minX)..<Int(tile.maxX) { check(x, y, 166, 2) }
+                }
+            }
         } else if self == .layout || self == .panels || self == .widths {
             let tick = self.layoutNumber(tick)
             // Keep independent panes separate even when their projections
@@ -460,6 +493,17 @@ private final class Board: NSView {
             let portrait = Portrait(tick)
             fill(portrait.page, 0xffffff)
             for mark in portrait.marks { fill(mark.rect, mark.color) }
+        } else if fixture == .rails {
+            let scene = Rails(tick)
+            fill(bounds, 0x282c35)
+            fill(scene.page, 0xffffff)
+            fill(scene.photo, 0x4d4d4d)
+            for tile in scene.participants {
+                fill(tile, 0xa6a6a6)
+                for y in [tile.minY - 540, tile.maxY + 40] {
+                    fill(CGRect(x: tile.minX, y: y, width: tile.width, height: 500), 0xffffff)
+                }
+            }
         } else if fixture == .layout || fixture == .panels || fixture == .widths {
             let tick = fixture.layoutNumber(tick)
             let background = tick == 2 ? 0x5c5c5c : 0x282c35

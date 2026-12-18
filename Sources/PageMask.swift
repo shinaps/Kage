@@ -678,11 +678,12 @@ enum PageMask {
             for x in contrastWidth { seed = shifted(seed, in: grid, x: x, y: 0) }
             seed.filters = [inverse]
             for x in contrastWidth { seed = shifted(seed, in: grid, x: -x, y: 0) }
-            // Recover the coarse cells lost by partial samples on both
-            // sides. Keep this to one cell so the edge of a neighbouring
-            // slide cannot reach across a 40 px meeting gutter.
+            // A 16 px margin can straddle two cells. At the leading
+            // edge the contrast sample can lose one more partial cell.
+            // The rim and native columns still constrain this support
+            // so it cannot set the final edge across a meeting gutter.
             for y: CGFloat in [-1, 2, -4, 3] { seed = shifted(seed, in: grid, x: 0, y: y) }
-            for x: CGFloat in [-1, 1] { seed = shifted(seed, in: grid, x: x, y: 0) }
+            for x: CGFloat in [-1, 2, -2] { seed = shifted(seed, in: grid, x: x, y: 0) }
             // A horizontal change in either direction has a light side.
             // Look for two such edges enclosing the target. When the
             // background continues uninterrupted across the screen,
