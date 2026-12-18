@@ -96,7 +96,11 @@ enum CoverageTests {
         // A pair of rails must meet even just below the wide-photo
         // threshold, and the resulting fill must retain both rails.
         let samples = footprint(PageMask.widthProof)
-        let distance = samples.max()! - 1
+        // The negative step recovers the leading edge. Keep enough
+        // positive reach to reject a meeting tile at the opposite edge.
+        precondition(samples.min()! < 0 && CGFloat(samples.max()!) * PageMask.cell.width >= 1280)
+        let extentInCells = samples.max()! - samples.min()!
+        let distance = extentInCells - 1
         let rails = Set([0, distance])
         let extended = Set(rails.flatMap { x in reach.map { x + $0 } })
         precondition(retreat.allSatisfy { abs($0) <= Int(PageMask.marginPadding) })
@@ -149,7 +153,7 @@ enum CoverageTests {
 
         // A full-width dark photo can remove every row vote. Require
         // enough continuous paper on both sides before bridging that gap.
-        let span = CGFloat(samples.max()!) * PageMask.cell.width
+        let span = CGFloat(extentInCells) * PageMask.cell.width
         precondition(span > 3840 * 0.4 && span <= 1568 - PageMask.cell.width)
         // A 960 px photo must fit inside one continuous band of a
         // 1,184 px sheet. Any interruption must prevent that projection.

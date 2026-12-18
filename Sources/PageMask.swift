@@ -63,7 +63,11 @@ enum PageMask {
     // Check every cell so even a 40 px gutter breaks up a row of slides.
     // Overlap the range where narrow page edges stop covering a growing
     // photo. A 1,568 px page must already qualify as a broad sheet.
-    static let widthProof: [CGFloat] = [1, 2, 4, 8, 16, 32, 34]
+    // Carry one 16-cell step toward the leading edge. A one-way
+    // sweep loses the left of a full-bleed photograph, while a
+    // balanced sweep can accept a clipped 1,150 px meeting tile
+    // at the right edge. Keep at least 1,280 px on the long side.
+    static let widthProof: [CGFloat] = [1, 2, 4, 8, -16, 32, 34]
     static let photoTrim: [CGFloat] = [1, -2, 1]
     // Evidence for thin vertical paper margins has to persist along a
     // column. Isolated headings and controls are not enough to join tiles.
@@ -580,8 +584,9 @@ enum PageMask {
             for x in widthProof { seed = shifted(seed, in: grid, x: x, y: 0) }
             seed.filters = [inverse]
             for x in widthProof { seed = shifted(seed, in: grid, x: -x, y: 0) }
-            // Allow one partial cell at each end. Native columns clip the result.
-            for x: CGFloat in [1, -1] { seed = shifted(seed, in: grid, x: x, y: 0) }
+            // Recover a partial cell plus the resampling phase. Both
+            // ends stay within the 40 px gap between meeting tiles.
+            for x: CGFloat in [-1, 2, -1] { seed = shifted(seed, in: grid, x: x, y: 0) }
             let wide = project(seed)
             // For a smaller page, find a continuous horizontal run above
             // and below the same interval. Check its two ends on the
