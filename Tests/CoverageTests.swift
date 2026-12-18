@@ -83,6 +83,8 @@ enum CoverageTests {
         let removed = footprint(PageMask.railTrim).count - 1 - railSpan
         precondition(removed >= 4 && footprint(PageMask.railRestore).count > removed)
         precondition(footprint(PageMask.railLength).count > 720)
+        // A half-size meeting still has a 20 px gap between rows.
+        precondition(footprint(PageMask.railGap).count - 1 < 20)
         precondition(CGFloat(railSpan) * PageMask.cell.width >= 782)
         precondition(CGFloat(railSpan + 8) * PageMask.cell.width < 960)
         precondition(CGFloat(footprint(PageMask.pageWidth).count) * PageMask.cell.width > 814)

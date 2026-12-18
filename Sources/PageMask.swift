@@ -46,6 +46,10 @@ enum PageMask {
     // The edge must persist beyond the height of a 720 px meeting
     // tile. Do not extrapolate from a single tall edge into its neighbor.
     static let railLength: [CGFloat] = [-1, 2, -4, 8, -16, 32, -64, 128, -256, 128, -128]
+    // Edge votes can already move sideways beneath a callout. Joining
+    // across a 20 px vertical gap as well would turn four separate
+    // slides around a participant into the sides of a single page.
+    static let railGap: [CGFloat] = [1, -2, 4, -8, 3]
     static let railGrow: [CGFloat] = [-1, 2, -4, 8, -16, 14, -5]
     static let railTrim: [CGFloat] = [-1, 2, -4, 8, -16, 19, -12]
     static let railRestore: [CGFloat] = [-1, 2, -4, 8, -11, 5]
@@ -364,9 +368,9 @@ enum PageMask {
                 // Let the edge move two cells under a callout before
                 // checking continuity. Only native columns set the width.
                 for x: CGFloat in [1, -2, 1] { pair = advance(pair, by: x) }
-                for y in lineGap { pair = advance(pair, by: y, across: true) }
+                for y in railGap { pair = advance(pair, by: y, across: true) }
                 pair.filters = [inverse]
-                for y in lineGap { pair = advance(pair, by: -y, across: true) }
+                for y in railGap { pair = advance(pair, by: -y, across: true) }
                 for y in railLength { pair = advance(pair, by: y, across: true) }
                 pair.filters = [inverse, gray, distant, connected, opaque,
                                 midway, reach, opaque, adjacent, border]
