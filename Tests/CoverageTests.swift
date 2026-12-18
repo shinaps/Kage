@@ -247,6 +247,7 @@ enum CoverageTests {
             let bounds = CGRect(x: 0, y: 0, width: CGFloat(width) / scale, height: 2160 / scale)
             var probes: [Double] = []
             var alignment: [CGPoint] = []
+            var sideSamples = 0
             var layers: [TestBackdrop] = []
             func mask(missing: String? = nil, supportsCapture: Bool = true) -> CALayer? {
                 PageMask.make(bounds: bounds, scale: scale, paper: NSObject(),
@@ -259,6 +260,11 @@ enum CoverageTests {
                                       let samples = filters.compactMap { ($0 as? TestFilter)?.redOffset }
                                       alignment.append(contentsOf: samples)
                                   }
+                                  // The inset and full masks each need one
+                                  // 32 px contrast sample for both polarities.
+                                  if sampleScale == 0.25, filters.contains(where: {
+                                      ($0 as? TestFilter)?.redOffset == CGPoint(x: 32 / scale, y: 0)
+                                  }) { sideSamples += 1 }
                                   probes.append(sampleScale)
                                   guard supportsCapture else { return CALayer() }
                                   let layer = TestBackdrop()
@@ -267,7 +273,8 @@ enum CoverageTests {
                               })
             }
             let live = mask()
-            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 13))
+            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 11))
+            precondition(sideSamples == 2)
             precondition(alignment == [CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0.5 / scale, y: 2 / scale),
                                        CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0, y: 2 / scale),
                                        CGPoint(x: 2 / scale, y: 0)])

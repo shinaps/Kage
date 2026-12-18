@@ -707,32 +707,37 @@ enum PageMask {
             // so it cannot set the final edge across a meeting gutter.
             for y: CGFloat in [-1, 2, -4, 3] { seed = shifted(seed, in: grid, x: 0, y: y) }
             for x: CGFloat in [-1, 2, -2] { seed = shifted(seed, in: grid, x: x, y: 0) }
-            // A horizontal change in either direction has a light side.
-            // Look for two such edges enclosing the target. When the
-            // background continues uninterrupted across the screen,
-            // leave the gap between separate cards clear.
+            // A photo can be lighter or darker than the desktop. Carry
+            // the two edge votes in red and green through one reduction.
+            // Threshold each separately so opposite edges in a textured
+            // cell cannot add up to a false wall between meeting tiles.
             guard let edge = neighbours(x: 32, y: 0),
-                  let boundary = matrix(zeros + [-100, 200, -100, 0, -1.5], false),
-                  let detect = matrix(zeros + [0, 0, 0, 100, -55], true) else { return nil }
+                  let sides = matrix([-100, 200, -100, 0, -1.5,
+                                       100, -200, 100, 0, -1.5,
+                                       0, 0, 0, 0, 0] + white, false),
+                  let detect = matrix([100, 0, 0, 0, -55,
+                                       0, 100, 0, 0, -55,
+                                       0, 0, 0, 0, 0] + white, true),
+                  // Preserve source-over for fractional votes too. Store
+                  // R * (1 - G) in premultiplied red and 1 - G in alpha.
+                  let weight = matrix([1, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0,
+                                       0, -1, 0, 0, 1], false),
+                  let union = matrix(zeros + [1, 0, 0, -1, 1], true) else { return nil }
             // Sample at 8 px vertically so a gap in a page edge
             // survives downsampling even between two bright cards.
             guard let wallDown = resize(width: sx, height: 1 / 8),
                   let wallUp = resize(width: 1, height: 8 * sy) else { return nil }
             var wallGrid = grid
             wallGrid.size.height = ceil(padded.height / 8)
-            // Each mask needs a separate layer tree. Capture both
-            // polarities so a photograph can be lighter or darker than
-            // the desktop without losing the edge of the page.
-            guard let opposite = matrix(zeros + [100, -200, 100, 0, -1.5], false) else { return nil }
             func sideEdges(inset: CGFloat, trim: [CGFloat]) -> CALayer {
                 let input = CALayer()
                 input.frame = wallGrid
                 input.masksToBounds = true
-                for polarity in [boundary, opposite] {
-                    let line = probe([mono, edge, polarity, wallDown, detect], 0.25)
-                    line.frame = padded
-                    input.addSublayer(line)
-                }
+                let line = probe([mono, edge, sides, wallDown, detect, weight, union], 0.25)
+                line.frame = padded
+                input.addSublayer(line)
                 var edges = input
                 if inset > 0 {
                     let central = CALayer()
