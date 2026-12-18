@@ -73,6 +73,8 @@ enum CoverageTests {
         precondition(footprint(PageMask.rowDepth) == Set(0...2))
         // A short turn at a corner must not count as a moving side.
         // Restore the entire detected run with minimal overhang at both ends.
+        let art = footprint(PageMask.artworkReach)
+        precondition(art.min() == 0 && CGFloat(art.max()!) * PageMask.cell.width >= 2400)
         let depth = footprint(PageMask.turnDepth)
         let sweep = footprint(PageMask.turnRestore)
         precondition(depth.count > 10 && sweep.max() == 3 && sweep.min() == -depth.count - 2)
@@ -88,6 +90,8 @@ enum CoverageTests {
         precondition(CGFloat(railSpan) * PageMask.cell.width >= 782)
         precondition(CGFloat(railSpan + 8) * PageMask.cell.width < 960)
         precondition(CGFloat(footprint(PageMask.pageWidth).count) * PageMask.cell.width > 814)
+        let sheetHeight = CGFloat(footprint(PageMask.pageHeight).count) * PageMask.cell.height
+        precondition(sheetHeight > 720 && sheetHeight < 800)
         let outline = footprint(PageMask.columnReach)
         precondition(outline.contains(-100) && outline.contains(100))
         let margins = footprint(PageMask.marginDepth)
@@ -273,11 +277,17 @@ enum CoverageTests {
                               })
             }
             let live = mask()
-            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 11))
+            precondition(live?.frame == bounds)
+            // Native probes share one source. Keep the sheet and inner
+            // edge votes reduced even when the backing scale changes.
+            let horizontal: [Double] = [1, 0.25, 1, 1, 1] + Array(repeating: 0.25, count: 9) + [1, 1]
+            let vertical: [Double] = [0.25, 0.25, 0.25, 1, 0.5, 0.25, 1]
+            precondition(probes == horizontal + vertical)
             precondition(sideSamples == 2)
-            precondition(alignment == [CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0.5 / scale, y: 2 / scale),
-                                       CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0, y: 2 / scale),
-                                       CGPoint(x: 2 / scale, y: 0)])
+            let row = CGPoint(x: 0, y: 2 / scale)
+            let column = CGPoint(x: 2 / scale, y: 0)
+            precondition(alignment == [row, CGPoint(x: 0.5 / scale, y: 2 / scale), row,
+                                       column, row, column, row, column, row, column])
             let source = layers[0]
             precondition(live?.sublayers?.count == 2 && live?.sublayers?.first === source)
             precondition(source.captureOnly && source.frame == bounds && source.groupName != nil)

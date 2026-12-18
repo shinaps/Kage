@@ -70,7 +70,7 @@ class QuickTests(unittest.TestCase):
         self.assertEqual(metrics["first_bad_frame"], 2)
 
     def test_motion_checks_exact_resize_sequence(self):
-        for case, count in (("motion", 12), ("layout", 21), ("panels", 19), ("widths", 19), ("rails", 16), ("gutter", 7), ("portrait", 16)):
+        for case, count in (("motion", 12), ("bands", 36), ("darkBands", 37), ("grayBands", 36), ("compactBands", 36), ("layout", 21), ("panels", 19), ("widths", 23), ("rails", 16), ("gutter", 9), ("portrait", 16)):
             rows = [[n, 0, -1, -1, 0, 0] for n in range(1, count + 1)]
             self.assertTrue(quick.analyze(rows, case)[1])
             with self.assertRaises(ValueError):
@@ -108,7 +108,7 @@ class QuickTests(unittest.TestCase):
             bad = [[i, 1, 23, 45, 43, 18] for i in range(1, 7)]
             output.return_value = json.dumps(bad)
             self.assertEqual(run("confirm"), 1)
-            output.assert_called_once_with("probe", "top", timeout=5)
+            output.assert_called_once_with("probe", "top", timeout=10)
             self.assertEqual(run("gate"), 1)
             output.return_value = json.dumps([[i, 0, -1, -1, 0, 0] for i in range(1, 7)])
             self.assertEqual(run("failed"), 0)
