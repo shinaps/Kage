@@ -71,6 +71,12 @@ enum CoverageTests {
             return values
         }
         precondition(footprint(PageMask.rowDepth) == Set(0...2))
+        // A five-cell response at each end of a straight tile is
+        // shorter than the continuous side evidence for a moving image.
+        precondition(footprint(PageMask.turnDepth).count > 10)
+        precondition(CGFloat(footprint(PageMask.pageWidth).count) * PageMask.cell.width > 700)
+        let outline = footprint(PageMask.columnReach)
+        precondition(outline.contains(-100) && outline.contains(100))
         let margins = footprint(PageMask.marginDepth)
         precondition(margins == Set(-4...4))
         precondition(CGFloat(margins.count) * PageMask.photoStep > 240)
@@ -82,7 +88,14 @@ enum CoverageTests {
         let distance = samples.max()! * 8 - 1
         let rails = Set([0, distance])
         let extended = Set(rails.flatMap { x in reach.map { x + $0 } })
-        precondition((0...distance).allSatisfy { x in retreat.allSatisfy { extended.contains(x - $0) } })
+        precondition(retreat.allSatisfy { abs($0) <= Int(PageMask.marginPadding) })
+        let restore = footprint(PageMask.marginRestore)
+        func bridge(_ pixels: Set<Int>) -> Set<Int> {
+            let core = pixels.filter { x in retreat.allSatisfy { pixels.contains(x - $0) } }
+            return Set(core.flatMap { x in restore.map { x + $0 } })
+        }
+        precondition(bridge(reach).isEmpty)
+        precondition(Set(0...distance).isSubset(of: bridge(extended)))
         precondition(PageMask.contrastOffset > 120)
         let band = footprint(PageMask.contrastWidth)
         let extent = CGFloat(band.count) * PageMask.cell.width
@@ -92,7 +105,7 @@ enum CoverageTests {
         let separatedMarks = Set(0..<26).union(28..<54)
         precondition(!separatedMarks.contains { x in band.allSatisfy { separatedMarks.contains(x - $0) } })
         let vertical = footprint(PageMask.columnDepth)
-        let spread = footprint(PageMask.grow)
+        let spread = footprint(PageMask.columnReach)
         let trim = footprint(PageMask.trim)
         let rows = Int(2160 / PageMask.cell.height)
         // Test the actual erosion and dilation spans, without depending
@@ -105,7 +118,10 @@ enum CoverageTests {
         let cells = { (height: Int) in Int(ceil(CGFloat(height) / PageMask.cell.height)) }
         let full = Set(0..<rows)
         precondition(project(full) == full)
-        precondition(project(Set(0..<cells(40))).isEmpty)
+        // The native horizontal opening rejects a 40 px control even
+        // when its height alone would qualify it for the vertical pass.
+        let side = footprint(PageMask.pageSide)
+        precondition(!(0..<40).contains { x in side.allSatisfy { (0..<40).contains(x - $0) } })
         // Keep the same 480–576 physical pixel range at every cell size.
         for start in cells(480)...cells(576) {
             let photo = start..<(start + cells(640))
@@ -115,7 +131,9 @@ enum CoverageTests {
             let gap = start..<(start + cells(1080))
             let separated = project(full.subtracting(gap))
             precondition(full.subtracting(gap).isSubset(of: separated))
-            precondition(!separated.contains(start + gap.count / 2))
+            // A projected column may cross the gutter. Only actual rows
+            // can admit it to the tint. FocusProbe.gutter tests that
+            // intersection on the compositor with the same 1080 px gap.
         }
 
         // A full-width dark photo can remove every row vote. Require
@@ -146,14 +164,14 @@ enum CoverageTests {
         // Short text gaps close even next to the page edge. A taller
         // gutter stays clear and the mask never grows past the paper.
         let line = footprint(PageMask.lineGap)
-        precondition(line == Set(-16...16))
+        precondition(line == Set(-19...19))
         func closeLine(_ paper: Set<Int>) -> Set<Int> {
             let expanded = Set(paper.flatMap { y in line.map { y + $0 } })
             return Set(expanded.filter { y in line.allSatisfy { expanded.contains(y + $0) } })
         }
-        for gap in [1, 26, 32, 33, 80] {
+        for gap in [1, 26, 32, 33, 37, 38, 39, 40, 80] {
             let paper = Set(0..<160).subtracting(20..<(20 + gap))
-            precondition(closeLine(paper) == (gap <= 32 ? Set(0..<160) : paper))
+            precondition(closeLine(paper) == (gap <= 38 ? Set(0..<160) : paper))
         }
         // Spaces within a long line provide local evidence even when
         // the bottom margin is zero. A solid meeting gap provides none.
@@ -195,7 +213,8 @@ enum CoverageTests {
             let bounds = CGRect(x: 0, y: 0, width: CGFloat(width) / scale, height: 2160 / scale)
             var probes: [Double] = []
             var alignment: [CGPoint] = []
-            func mask(missing: String? = nil) -> CALayer? {
+            var layers: [TestBackdrop] = []
+            func mask(missing: String? = nil, supportsCapture: Bool = true) -> CALayer? {
                 PageMask.make(bounds: bounds, scale: scale, paper: NSObject(),
                               filter: { name, _ in name == missing ? nil : TestFilter() },
                               matrix: { values, _ in
@@ -207,20 +226,37 @@ enum CoverageTests {
                                       alignment.append(contentsOf: samples)
                                   }
                                   probes.append(sampleScale)
-                                  return CALayer()
+                                  guard supportsCapture else { return CALayer() }
+                                  let layer = TestBackdrop()
+                                  layers.append(layer)
+                                  return layer
                               })
             }
             let live = mask()
-            precondition(live?.frame == bounds && probes == [1, 1, 1] + Array(repeating: 0.25, count: 8))
+            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 11))
             precondition(alignment == [CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0.5 / scale, y: 2 / scale),
+                                       CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0, y: 2 / scale),
                                        CGPoint(x: 2 / scale, y: 0)])
-            let coverage = live?.sublayers?.first
+            let source = layers[0]
+            precondition(live?.sublayers?.count == 2 && live?.sublayers?.first === source)
+            precondition(source.captureOnly && source.frame == bounds && source.groupName != nil)
+            for (layer, resolution) in zip(layers, probes).dropFirst() {
+                precondition(!layer.captureOnly)
+                precondition((layer.groupName == source.groupName) == (resolution == 1))
+            }
+            let coverage = live?.sublayers?.last
             precondition(coverage?.frame.origin == CGPoint(x: -PageMask.cell.width / scale,
                                                            y: -PageMask.cell.height / scale))
             precondition(mask(missing: "lanczosResize") == nil)
             precondition(mask(missing: "chromaticAberration") == nil)
-            precondition(coverage?.mask != nil)
+            precondition(mask(supportsCapture: false) == nil)
+            precondition(coverage?.mask != nil && coverage?.opacity == 1)
         }
+    }
+
+    private final class TestBackdrop: CALayer {
+        @objc dynamic var captureOnly = false
+        @objc dynamic var groupName: String?
     }
 
     private final class TestFilter: NSObject {

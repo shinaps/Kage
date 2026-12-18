@@ -69,6 +69,15 @@ class QuickTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(metrics["first_bad_frame"], 2)
 
+    def test_motion_checks_exact_resize_sequence(self):
+        for case, count in (("motion", 12), ("layout", 21), ("gutter", 7)):
+            rows = [[n, 0, -1, -1, 0, 0] for n in range(1, count + 1)]
+            self.assertTrue(quick.analyze(rows, case)[1])
+            with self.assertRaises(ValueError):
+                quick.analyze(rows[:3] + rows[4:] + [[count + 1, 0, -1, -1, 0, 0]], case)
+            rows[3] = [4, 1, 700, 280, 43, 18]
+            self.assertFalse(quick.analyze(rows, case)[1])
+
     def test_failure_history_and_build_identity(self):
         history = [dict(case="gray", status="fail", revision="old"),
                    dict(case="top", status="pass", revision="old"),

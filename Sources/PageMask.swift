@@ -8,11 +8,10 @@ enum PageMask {
     // Require dense paper across three consecutive pixels. A thin
     // caption counts, but sparse text above a page must not extend it.
     static let rowDepth: [CGFloat] = [1, 1]
-    static let columnDepth: [CGFloat] = [1, 2]
+    static let columnDepth: [CGFloat] = [1, 1]
     // Cover a tall photograph, or a short isolated caption below it.
     // Rows determine the exact top and bottom. Limit their horizontal
     // reach so opposing meeting tiles cannot fill an empty middle tile.
-    static let grow: [CGFloat] = [-1, 2, -4, 8, -16, 21, -15]
     static let trim: [CGFloat] = [-1, 2, -1]
     static let rowWidth: [CGFloat] = [1, 2, 2]
     // The sweep must close a long line of ink but stop before a
@@ -25,12 +24,22 @@ enum PageMask {
     // keeping a dark tile clear even in a half-size meeting window.
     static let textGrow: [CGFloat] = [1, -2, 4, -8, 5]
     static let textTrim: [CGFloat] = [1, -2, 4, -7, 5]
-    // Close runs up to 32 pixels tall (a bold heading or badge).
-    // The symmetric reach fits the guard band even at a screen edge.
-    static let lineGap: [CGFloat] = [1, -2, 4, -8, 11, -6]
+    // A 37 px badge can touch the edge of a narrow page. Use the
+    // smallest symmetric reach that still leaves a 40 px gutter open.
+    static let lineGap: [CGFloat] = [1, -2, 4, -8, 14, -9]
     // Only the projected coordinate is compressed. Native edges and
     // cell offsets are specified in physical pixels at both scales.
     static let cell = CGSize(width: 16, height: 16)
+
+    // The outer frame needs two independent spans. A large tile can
+    // satisfy either test alone. Only their intersection may extend
+    // across a moving dark shape that reaches the paper edge.
+    static let pageWidth: [CGFloat] = [1, 2, 4, 8, 16, 16]
+    static let sideReach: [CGFloat] = [-1, 2, -4, 8, -16, 32, -47, 26]
+    static let turnDepth: [CGFloat] = [1, 2, 4, 8]
+    static let pageSide: [CGFloat] = [1, 2, 4, 8, 16, 10]
+    static let localReach: [CGFloat] = [-1, 2, -4, 8, -16, 21, -15, 32, -32]
+    static let columnReach: [CGFloat] = [-1, 2, -4, 8, -16, 32, -64, 96, -31]
 
     // Sample broad paper at eight-cell intervals. Only panels with
     // support across nearly half of a 4K screen can bridge a completely
@@ -41,11 +50,16 @@ enum PageMask {
     // column. Isolated headings and controls are not enough to join tiles.
     static let marginDepth: [CGFloat] = [-1, 2, -3, 2]
     static let marginGrow: [CGFloat] = [-1, 2, -4, 8, -16, 32, -64, 32]
-    static let marginTrim: [CGFloat] = [-1, 2, -4, 8, -16, 32, -48, 38]
+    static let marginTrim: [CGFloat] = [-1, 2, -4, 8, -16, 32, -64, 45, -10]
+    static let marginRestore: [CGFloat] = [-1, 2, -4, 8, -13, 13]
+    static let marginPadding: CGFloat = 100
     static let contrastOffset: CGFloat = 320
     // A 600 px meeting tile or a detached heading cannot establish
     // support for a photograph. A 700 px document still can.
     static let contrastWidth: [CGFloat] = [1, 2, 4, 8, 16, 9]
+    // A photo may keep 256 px of paper on each side when its upper
+    // edge is scrolled away. Do not treat a full 600 px tile as a rail.
+    static let marginSample: CGFloat = 288
     static let photoStep: CGFloat = 32
 
     static func make(bounds localBounds: CGRect, scale: CGFloat, paper: NSObject,
@@ -56,10 +70,8 @@ enum PageMask {
         let white: [Float] = [0, 0, 0, 0, 1]
         let zeros = [Float](repeating: 0, count: 15)
         let alpha: [Float] = [0, 0, 0, 1, 0]
-        // Demand actual paper in each column. This also rejects gray
-        // sidebars without another full-screen blurred coverage layer.
         guard let material = matrix(zeros + [210, 710, 80, 0, -370], false),
-              let column = matrix(zeros + [210, 710, 80, 0, -657], false),
+              let bright = matrix(zeros + [210, 710, 80, 0, -657], false),
               let gray = matrix(alpha + alpha + alpha + white, true),
               let half = matrix(zeros + [0, 0, 0, 0.5, 0], true),
               let both = matrix(zeros + [0, 0, 0, 16, -10], true),
@@ -71,20 +83,34 @@ enum PageMask {
             f.setValue(width / height, forKey: "inputAspectRatio")
             return f
         }
-        // Rows need high occupancy to reject text. The lower column
-        // cutoff keeps ink inside a page from opening holes in the tint.
+        // Rows need high occupancy to reject text outside the document.
         guard let binary = matrix(zeros + [0, 0, 0, 1000, -500], true),
               let rowInk = matrix(zeros + [-1000, 0, 0, 0, 740], true),
               // A single pixel of paper can remain in a 16 px cell.
               // In the half-cell sample, 7.5% separates that edge from
               // the Lanczos fringe of the neighbouring meeting tile.
-              let localInk = matrix(zeros + [-1000, 0, 0, 0, 75], true),
-              let ink = matrix(zeros + [-1000, 0, 0, 0, 340], true) else { return nil }
+              let localInk = matrix(zeros + [-1000, 0, 0, 0, 75], true) else { return nil }
         // Keep a guard cell around the mask so the phase shift can
         // recover the first pixels without copying a neighbouring vote.
         let unit = 1 / scale
         let padded = CGRect(x: 0, y: 0, width: localBounds.width + 2 * cell.width * unit,
                             height: localBounds.height + 2 * cell.height * unit)
+        // The native row, column and margin tests must share the same
+        // display origin, even when only a small area was redrawn. A
+        // one-pixel shift here exposes an entire white edge. Keep the
+        // padded working area off the shared backdrop itself.
+        let source = probe([], 1)
+        guard source.responds(to: NSSelectorFromString("setCaptureOnly:")) else { return nil }
+        let nativeGroup = UUID().uuidString
+        source.setValue(true, forKey: "captureOnly")
+        source.setValue(nativeGroup, forKey: "groupName")
+        source.frame = localBounds
+        live.addSublayer(source)
+        func nativeProbe(_ filters: [NSObject]) -> CALayer {
+            let sample = probe(filters, 1)
+            sample.setValue(nativeGroup, forKey: "groupName")
+            return sample
+        }
         // A zero-radius shadow supplies a second sample of binary coverage.
         // It is never applied to the tint or to the underlying desktop.
         func shifted(_ source: CALayer, in grid: CGRect, x: CGFloat, y: CGFloat) -> CALayer {
@@ -97,6 +123,32 @@ enum PageMask {
             source.shadowRadius = 0
             result.addSublayer(source)
             return result
+        }
+
+        // Positive cells mark a persistent change in the position of a
+        // paper edge. A straight tile edge only responds at its corners.
+        // Each axis needs its own layer tree to avoid reparenting a mask.
+        func turns(in panel: CGRect) -> CALayer? {
+            guard let coarse = resize(width: 1 / cell.width, height: 1 / cell.height),
+                  let across = neighbours(x: 5, y: 0),
+                  let along = neighbours(x: 0, y: 5),
+                  let turn = matrix(zeros + [-100, 200, -100, 0, -50], false) else { return nil }
+            let votes = probe([paper, coarse, binary, gray, across, turn, gray, along, turn], 0.25)
+            votes.frame = padded
+            var core = CALayer()
+            core.frame = panel
+            core.masksToBounds = true
+            core.addSublayer(votes)
+            for x: CGFloat in [-1, 2, -4, 8, -5] { core = shifted(core, in: panel, x: x, y: 0) }
+            core.filters = [inverse]
+            for y in turnDepth {
+                core = shifted(core, in: panel, x: 0, y: y)
+            }
+            core.filters = [inverse]
+            for y: CGFloat in [-1, 2, -4, 8, -16, 17, -21] {
+                core = shifted(core, in: panel, x: 0, y: y)
+            }
+            return core
         }
 
         // A row determines the top and bottom boundaries. A column
@@ -124,7 +176,19 @@ enum PageMask {
             let offset = horizontal ? CGPoint(x: 0, y: phase) : CGPoint(x: phase, y: 0)
             align.setValue(NSValue(point: offset), forKey: "inputRedOffset")
             align.setValue(true, forKey: "inputExtendEdges")
-            let sample = probe([horizontal ? material : column, down, gray, align, horizontal ? rowInk : ink], 1)
+            let rowFilters = [material, down, gray, align, rowInk]
+            let sample: CALayer
+            if horizontal {
+                // Both axes require actual paper so a gray participant
+                // between four slides cannot become a document. Only a
+                // confirmed sloping side accepts the darker material.
+                sample = nativeProbe([bright, down, gray, align, rowInk])
+            } else {
+                // Require brighter pixels to keep gray sidebars out. The
+                // lower column occupancy still admits paper under text.
+                guard let ink = matrix(zeros + [-1000, 0, 0, 0, 340], true) else { return nil }
+                sample = nativeProbe([bright, down, gray, align, ink])
+            }
             sample.frame = padded
             var seed = CALayer()
             seed.frame = grid
@@ -146,11 +210,11 @@ enum PageMask {
             // Closing joins small breaks in the paper.
             // A gap wider than the sweep stays clear across its entire
             // width, including the centre of a dark meeting tile.
-            for step in horizontal ? rowGrow : grow { seed = advance(seed, by: step) }
+            for step in horizontal ? rowGrow : columnReach { seed = advance(seed, by: step) }
             seed.filters = [inverse]
             for step in horizontal ? rowTrim : trim { seed = advance(seed, by: step) }
-            seed.filters = [inverse]
             if horizontal {
+                seed.filters = [inverse]
                 // The density test rejects bright headings outside a page.
                 // A second, less strict pass requires local paper even on
                 // the last line, where there is no lower margin to sample.
@@ -159,7 +223,7 @@ enum PageMask {
                 guard let alignText = filter("chromaticAberration", ["inputRedOffset", "inputExtendEdges"]) else { return nil }
                 alignText.setValue(NSValue(point: CGPoint(x: 0.5 / scale, y: phase)), forKey: "inputRedOffset")
                 alignText.setValue(true, forKey: "inputExtendEdges")
-                let face = probe([material, down, gray, alignText, localInk], 1)
+                let face = nativeProbe([bright, down, gray, alignText, localInk])
                 face.frame = padded
                 var text = CALayer()
                 text.frame = grid
@@ -174,13 +238,241 @@ enum PageMask {
                 seed.mask = text
                 // Close only bounded gaps. A fixed pair of samples can
                 // miss the paper above a title or land on another line.
-                for y in lineGap { seed = advance(seed, by: y, across: true) }
+                // The sweep reaches beyond the 16 px sampling border.
+                // Clip only after both directions to keep the last rows
+                // clear when the page ends just above the display edge.
+                let marginHeight = 4 * unit
+                var extended = grid
+                extended.size.height += 2 * marginHeight
+                let bounded = CALayer()
+                bounded.frame = extended
+                seed.frame.origin.y = marginHeight
+                bounded.addSublayer(seed)
+                seed = bounded
+                for y in lineGap { seed = shifted(seed, in: extended, x: 0, y: y) }
                 seed.filters = [inverse]
-                for y in lineGap { seed = advance(seed, by: -y, across: true) }
+                for y in lineGap { seed = shifted(seed, in: extended, x: 0, y: -y) }
                 seed.filters = [inverse]
+                seed.frame.origin.y = -marginHeight
+
+                // Extend the long rows across a moving image without
+                // consulting the local text mask inside the frame.
+                let support = nativeProbe(rowFilters)
+                support.frame = padded
+                var span = CALayer()
+                span.frame = grid
+                span.masksToBounds = true
+                span.addSublayer(support)
+                for x in pageWidth { span = advance(span, by: x) }
+                for y in rowDepth { span = advance(span, by: y, across: true) }
+                span.filters = [inverse]
+                for y in rowDepth { span = advance(span, by: -y, across: true) }
+                for x: CGFloat in [-1, 2, -4, 8, -16, 32, -64, 64, -96, 8] { span = advance(span, by: x) }
+                // A long row alone would join the two bright sides
+                // of a meeting. Limit the reach from the sloping side
+                // to 68 cells so the support does not continue underneath
+                // a neighbouring tile after passing through the image.
+                // These reduced votes never set the visible top or bottom.
+                let height = ceil(grid.height / (cell.height * unit)) * unit
+                let panel = CGRect(x: 0, y: 0, width: grid.width, height: height)
+                guard let native = resize(width: 1, height: cell.height),
+                      var core = turns(in: panel) else { return nil }
+                for x in sideReach {
+                    core = shifted(core, in: panel, x: x, y: 0)
+                }
+                let projection = CALayer()
+                projection.frame = grid
+                projection.addSublayer(core)
+                projection.filters = [native, binary]
+                span.mask = projection
+                let union = CALayer()
+                union.frame = grid
+                // A narrow feed can have just 16 px of paper beside a photo.
+                // Keep the native row coordinate and accept partial cells.
+                // Weight red more here so warm callouts crossing a margin
+                // can carry the edge without admitting a neutral gray tile.
+                guard let edgeInk = matrix(zeros + [-1000, 0, 0, 0, 225], true),
+                      let adjacent = neighbours(x: marginSample / cell.width, y: 0),
+                      let narrow = matrix(zeros + [-100, 100, -100, 0, -50], false),
+                      let margin = matrix(zeros + [360, 590, 50, 0, -657], false) else { return nil }
+                let edge = nativeProbe([margin, down, gray, align, edgeInk])
+                edge.frame = padded
+                var pair = CALayer()
+                pair.frame = grid
+                pair.masksToBounds = true
+                pair.addSublayer(edge)
+                // Reject isolated headings first, bridge short interruptions
+                // in a rail, then require a long continuous run. Otherwise
+                // text above the page would extend its top into the desktop.
+                let edgeDepth: [CGFloat] = [-1, 2, -4, 8, -16]
+                for y in edgeDepth { pair = advance(pair, by: y, across: true) }
+                pair.filters = [inverse]
+                for y in edgeDepth { pair = advance(pair, by: -y, across: true) }
+                for y in lineGap { pair = advance(pair, by: y, across: true) }
+                pair.filters = [inverse]
+                for y in lineGap { pair = advance(pair, by: -y, across: true) }
+                let length: [CGFloat] = [-1, 2, -4, 8, -16, 32, -64, 64, -21]
+                for y in length { pair = advance(pair, by: y, across: true) }
+                pair.filters = [inverse, gray, adjacent, narrow]
+                // Bridge up to 944 px between persistent sides. Stop short
+                // of the gap occupied by a separate 960 px participant.
+                let spanWidth: [CGFloat] = [-1, 2, -4, 8, -16, 17, -11]
+                for x in spanWidth { pair = advance(pair, by: x) }
+                pair.filters = [inverse]
+                for x in spanWidth { pair = advance(pair, by: -x) }
+                pair.filters = [inverse]
+                for y in length { pair = advance(pair, by: -y, across: true) }
+                for x: CGFloat in [-1, 2] { pair = advance(pair, by: x) }
+                union.addSublayer(pair)
+                union.addSublayer(span)
+                union.addSublayer(seed)
+                return union
             }
-            return seed
+
+            for x in pageSide { seed = advance(seed, by: x, across: true) }
+            seed.filters = [inverse]
+            for x in pageSide { seed = advance(seed, by: -x, across: true) }
+            return fillColumns(seed, in: grid)
         }
+
+        // White columns remain exact. Fill dark columns only between
+        // projected sides, preserving even a narrow straight gutter.
+        func fillColumns(_ seed: CALayer, in grid: CGRect) -> CALayer? {
+            let panel = CGRect(x: 0, y: 0, width: grid.width / cell.width, height: grid.height)
+            guard let native = resize(width: cell.width, height: 1),
+                  var core = turns(in: panel) else { return nil }
+            for step in columnReach { core = shifted(core, in: panel, x: 0, y: step) }
+            // Keep the long native projection local unless a sloping
+            // side explains why the paper disappeared. Otherwise a white
+            // sheet below a grey window would dim both along the same column.
+            // Half-scale samples keep a three-pixel caption visible. Use
+            // eight-pixel horizontal cells so the edge vote cannot jump
+            // across the gutter to an adjacent gray participant.
+            guard let coarse = resize(width: 2 / cell.width, height: 2 / cell.height),
+                  let expand = resize(width: cell.width / 2, height: 0.5),
+                  let present = matrix(zeros + [0, 0, 0, 1000, -50], true),
+                  var motion = turns(in: panel) else { return nil }
+            let source = probe([paper, coarse, present], 0.5)
+            source.frame = padded
+            var local = CALayer()
+            // Close only vertical gaps with paper at both ends. A one-sided
+            // reach would dim a separate participant below a white slide.
+            // Preserve the entire sweep (-68 ... +63 cells) at display edges.
+            var paddedPanel = panel
+            paddedPanel.size.width = 2 * panel.width + 160 * unit
+            paddedPanel.size.height = panel.height * 2 + 136 * unit
+            source.frame.origin.y = 72 * unit
+            local.frame = paddedPanel
+            local.masksToBounds = true
+            local.addSublayer(source)
+            for step in localReach { local = shifted(local, in: paddedPanel, x: 0, y: step) }
+            local.filters = [inverse]
+            for step in localReach { local = shifted(local, in: paddedPanel, x: 0, y: -step) }
+            local.filters = [inverse]
+            // A photo can scroll out at one end. Only narrow, isolated
+            // margins can bridge it. Broad meeting tiles also flank a
+            // gap but should leave the participant in the middle alone.
+            guard let sides = neighbours(x: marginSample * 2 / cell.width, y: 0),
+                  let isolated = matrix(zeros + [-100, 100, -100, 0, -50], false) else { return nil }
+            let rails = probe([paper, coarse, binary], 0.25)
+            rails.frame = source.frame
+            var paired = CALayer()
+            paired.frame = paddedPanel
+            paired.masksToBounds = true
+            paired.addSublayer(rails)
+            paired.filters = [gray, sides, isolated]
+            // Close up to 1,152 px at the eight-pixel pitch.
+            let across: [CGFloat] = [1, 2, 4, 8, 16, 32, 64, 17]
+            for step in across { paired = shifted(paired, in: paddedPanel, x: step, y: 0) }
+            paired.filters = [inverse]
+            for step in across { paired = shifted(paired, in: paddedPanel, x: -step, y: 0) }
+            paired.filters = [inverse]
+            // A caption overlay can hide the ends of both white margins.
+            // This allowance only permits existing native columns. The row
+            // test still owns the exact first and last pixels of the feed.
+            for y: CGFloat in [1, -2, 4, -8, 8, -3] { paired = shifted(paired, in: paddedPanel, x: 0, y: y) }
+            let combined = CALayer()
+            combined.frame = paddedPanel
+            combined.addSublayer(paired)
+            combined.addSublayer(local)
+            local = combined
+            // Account for partial cells and the phase of the two resizes.
+            // Recover the leading row in every alignment while avoiding
+            // the next tile across a 40 px horizontal gutter.
+            for step: CGFloat in [-1, -1, 2] { local = shifted(local, in: paddedPanel, x: step, y: 0) }
+            for step: CGFloat in [-1, 3, -1] { local = shifted(local, in: paddedPanel, x: 0, y: step) }
+            local.frame.origin.y = -72 * unit
+            for x in sideReach {
+                motion = shifted(motion, in: panel, x: x, y: 0)
+            }
+            let sloped = CALayer()
+            sloped.frame = grid
+            sloped.addSublayer(motion)
+            sloped.filters = [native, binary]
+            let votes = CALayer()
+            votes.frame = grid
+            votes.addSublayer(local)
+            votes.filters = [expand, binary]
+            let allowed = CALayer()
+            allowed.frame = grid
+            allowed.addSublayer(votes)
+            allowed.addSublayer(sloped)
+            seed.mask = allowed
+            // Extend a copy beyond the right edge, then overlap the two
+            // directions at half alpha. Only their intersection survives.
+            var distance: CGFloat = 1
+            while distance * unit < panel.width {
+                let area = CGRect(x: 0, y: 0, width: panel.width + 2 * distance * unit, height: panel.height)
+                core.frame = area
+                core = shifted(core, in: area, x: distance, y: 0)
+                distance *= 2
+            }
+            core.filters = [half]
+            core = shifted(core, in: panel, x: 1 - distance, y: 0)
+            core.filters = [both, inverse]
+            for x: CGFloat in [-1, 2, -4, 5, -2] { core = shifted(core, in: panel, x: x, y: 0) }
+            core.filters = [inverse]
+            // Two documents may each contain diagonal artwork. A sustained
+            // strip of paper on both sides of a straight gap separates them.
+            // Check this only for inferred columns. Direct paper always wins.
+            guard let reduce = resize(width: 1 / cell.width, height: 1 / cell.height),
+                  let near = neighbours(x: 2, y: 0),
+                  let left = matrix(zeros + [100, -100, 0, 0, -50], false),
+                  let right = matrix(zeros + [0, -100, 100, 0, -50], false) else { return nil }
+            func wall(_ polarity: NSObject, direction: CGFloat) -> CALayer {
+                let sensor = probe([paper, reduce, binary, gray, near, polarity], 0.25)
+                sensor.frame = padded
+                var edge = CALayer()
+                edge.frame = panel
+                edge.masksToBounds = true
+                edge.addSublayer(sensor)
+                edge.filters = [inverse]
+                for step in turnDepth { edge = shifted(edge, in: panel, x: 0, y: step) }
+                edge.filters = [inverse]
+                var step: CGFloat = 1
+                while step * unit < panel.width {
+                    edge = shifted(edge, in: panel, x: step * direction, y: 0)
+                    step *= 2
+                }
+                return edge
+            }
+            var divider = wall(left, direction: 1)
+            divider.mask = wall(right, direction: -1)
+            for step in columnReach { divider = shifted(divider, in: panel, x: 0, y: step) }
+            for x: CGFloat in [-1, 2, -1] { divider = shifted(divider, in: panel, x: x, y: 0) }
+            divider.filters = [inverse]
+            core.mask = divider
+            let projection = CALayer()
+            projection.frame = grid
+            projection.addSublayer(core)
+            projection.filters = [native, binary]
+            let union = CALayer()
+            union.frame = grid
+            union.addSublayer(projection)
+            union.addSublayer(seed)
+            return union
+        }
+
         // Sample a pair of neighbours at equal distances. The middle
         // channel is the original value. The channels carry evidence
         // for the mask only and are never used to colour the page.
@@ -216,7 +508,7 @@ enum PageMask {
             // phase at both ends. Join adjacent samples as well so a
             // missed cell cannot leave a vertical stripe through a photo.
             // Native columns still clip the result.
-            for x: CGFloat in [-8, -16, -32, -64, -16, 16, -1, 2] { seed = shifted(seed, in: grid, x: x, y: 0) }
+            for x: CGFloat in [-8, -16, -32, -64, -8, -1, 2, -4, 4] { seed = shifted(seed, in: grid, x: x, y: 0) }
             // Project from both ends in a taller working buffer. A fixed
             // empty border would discard photographs near the top or
             // bottom of the screen, especially on short displays.
@@ -244,11 +536,10 @@ enum PageMask {
 
             // The native row test deliberately rejects short runs, so it
             // loses the narrow white margins beside a dark photograph.
-            // A thin rail has no parallel support seven cells away
-            // on either side. Only such rails may bridge longer gaps.
+            // Require dark neighbours on both sides of a rail.
             // A solid bright tile must not dim the dark tile beside it.
             guard let sparse = matrix(zeros + [0, 0, 0, -1000, 280], true),
-                  let sides = neighbours(x: 7, y: 0),
+                  let sides = neighbours(x: marginSample / cell.width, y: 0),
                   let isolated = matrix(zeros + [-100, 100, -100, 0, -50], false) else { return nil }
             let margin = probe([paper, down, sparse], 0.25)
             margin.frame = padded
@@ -262,9 +553,25 @@ enum PageMask {
             // Restore the vertical span only after the thin rails have
             // been distinguished from full-width page rows.
             for y: CGFloat in [-1, 2, -4, 3] { seed = shifted(seed, in: grid, x: 0, y: -y) }
-            for x in marginGrow { seed = shifted(seed, in: grid, x: x, y: 0) }
+            // A lone sliver along a sloping image is not a pair of
+            // margins. Trim more than we grew, then restore survivors.
+            // Reserve space on both sides so clipping cannot preserve
+            // the sliver near the left or right display edge.
+            var canvas = grid
+            canvas.size.width += 2 * marginPadding * unit
+            seed.frame.origin.x = marginPadding * unit
+            for x in marginGrow { seed = shifted(seed, in: canvas, x: x, y: 0) }
             seed.filters = [inverse]
-            for x in marginTrim { seed = shifted(seed, in: grid, x: x, y: 0) }
+            for x in marginTrim { seed = shifted(seed, in: canvas, x: x, y: 0) }
+            seed.filters = [inverse]
+            for x in marginRestore { seed = shifted(seed, in: canvas, x: x, y: 0) }
+            seed.filters = [inverse]
+            seed.frame.origin.x = -marginPadding * unit
+            let clipped = CALayer()
+            clipped.frame = grid
+            clipped.masksToBounds = true
+            clipped.addSublayer(seed)
+            seed = clipped
             // At a display edge there are no negative votes beyond the
             // screen. Reserve the last two cells for native evidence to
             // avoid projecting a partial sample into a one-pixel gap.
@@ -280,10 +587,13 @@ enum PageMask {
 
             // Limit photo support to rows with both a top and a bottom
             // sheet. The side edges below distinguish a photo from a gutter.
+            // Even a black gutter with white on one side and a gray tile
+            // (luma <= 0.657) on the other scores below 168. White on
+            // both sides still supports a photo below about 0.8 luminance.
             let luma: [Float] = [0.21, 0.71, 0.08, 0, 0]
             guard let mono = matrix(luma + luma + luma + white, false),
                   let ends = neighbours(x: 0, y: contrastOffset),
-                  let contrast = matrix(zeros + [100, -80, 100, 0, -138], false) else { return nil }
+                  let contrast = matrix(zeros + [100, -40, 100, 0, -168], false) else { return nil }
             let photo = probe([mono, ends, contrast, down, binary], 0.25)
             photo.frame = padded
             seed = CALayer()
