@@ -71,10 +71,21 @@ enum CoverageTests {
             return values
         }
         precondition(footprint(PageMask.rowDepth) == Set(0...2))
-        // A five-cell response at each end of a straight tile is
-        // shorter than the continuous side evidence for a moving image.
-        precondition(footprint(PageMask.turnDepth).count > 10)
-        precondition(CGFloat(footprint(PageMask.pageWidth).count) * PageMask.cell.width > 700)
+        // A short turn at a corner must not count as a moving side.
+        // Restore the entire detected run with minimal overhang at both ends.
+        let depth = footprint(PageMask.turnDepth)
+        let sweep = footprint(PageMask.turnRestore)
+        precondition(depth.count > 10 && sweep.max() == 3 && sweep.min() == -depth.count - 2)
+
+        // A single edge (four cells of contrast) must disappear. Two
+        // margins can support a phone page, but not a 960 px meeting slot.
+        let railSpan = footprint(PageMask.railGrow).count - 1
+        let removed = footprint(PageMask.railTrim).count - 1 - railSpan
+        precondition(removed >= 4 && footprint(PageMask.railRestore).count > removed)
+        precondition(footprint(PageMask.railLength).count > 720)
+        precondition(CGFloat(railSpan) * PageMask.cell.width >= 782)
+        precondition(CGFloat(railSpan + 8) * PageMask.cell.width < 960)
+        precondition(CGFloat(footprint(PageMask.pageWidth).count) * PageMask.cell.width > 814)
         let outline = footprint(PageMask.columnReach)
         precondition(outline.contains(-100) && outline.contains(100))
         let margins = footprint(PageMask.marginDepth)
@@ -84,8 +95,8 @@ enum CoverageTests {
         let retreat = footprint(PageMask.marginTrim)
         // A pair of rails must meet even just below the wide-photo
         // threshold, and the resulting fill must retain both rails.
-        let samples = footprint(PageMask.widthProof.map { $0 / 8 })
-        let distance = samples.max()! * 8 - 1
+        let samples = footprint(PageMask.widthProof)
+        let distance = samples.max()! - 1
         let rails = Set([0, distance])
         let extended = Set(rails.flatMap { x in reach.map { x + $0 } })
         precondition(retreat.allSatisfy { abs($0) <= Int(PageMask.marginPadding) })
@@ -138,8 +149,21 @@ enum CoverageTests {
 
         // A full-width dark photo can remove every row vote. Require
         // enough continuous paper on both sides before bridging that gap.
-        let span = CGFloat(samples.max()!) * 8 * PageMask.cell.width
-        precondition(span > 3840 * 0.4 && span < 3840 * 0.55)
+        let span = CGFloat(samples.max()!) * PageMask.cell.width
+        precondition(span > 3840 * 0.4 && span <= 1568 - PageMask.cell.width)
+        // A 960 px photo must fit inside one continuous band of a
+        // 1,184 px sheet. Any interruption must prevent that projection.
+        let frame = footprint(PageMask.frameProof)
+        let frameSpan = CGFloat(frame.count - 1) * PageMask.cell.width
+        precondition(frameSpan > 960 && frameSpan <= 1184 - 2 * PageMask.cell.width)
+        let page = Set(0..<74)
+        let interrupted = page.subtracting(36..<38)
+        func containsRun(_ cells: Set<Int>) -> Bool {
+            cells.contains { x in frame.allSatisfy { cells.contains(x - $0) } }
+        }
+        precondition(containsRun(page) && !containsRun(interrupted))
+        let gapHeight = CGFloat(footprint(PageMask.frameGap).count - 1) * PageMask.photoStep
+        precondition(gapHeight >= 592 && gapHeight < 720)
         // Short captions under a photograph still have column support.
         let body = Set(cells(720)..<cells(1220))
         for y in [1430, 1590] {
@@ -233,7 +257,7 @@ enum CoverageTests {
                               })
             }
             let live = mask()
-            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 11))
+            precondition(live?.frame == bounds && probes == [1, 1, 1, 1, 0.25, 1, 1, 0.25, 0.25, 0.5] + Array(repeating: 0.25, count: 13))
             precondition(alignment == [CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0.5 / scale, y: 2 / scale),
                                        CGPoint(x: 0, y: 2 / scale), CGPoint(x: 0, y: 2 / scale),
                                        CGPoint(x: 2 / scale, y: 0)])

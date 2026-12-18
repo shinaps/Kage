@@ -15,7 +15,7 @@ import sys
 
 import qa
 
-PIXELS = ("center", "gray", "top", "bottom", "meeting", "meetingGray", "meetingBlack", "letters", "document", "motion", "layout", "gutter", "wake")
+PIXELS = ("center", "gray", "top", "bottom", "meeting", "meetingGray", "meetingBlack", "letters", "document", "motion", "layout", "panels", "widths", "gutter", "portrait", "wake")
 CASES = PIXELS + qa.FOCUS_PHASES
 LOG = qa.OUT / "quick.jsonl"
 
@@ -26,7 +26,7 @@ def analyze(rows, case=None):
         raise ValueError("missing or duplicate fixture frames")
     if case == "wake" and [row[0] for row in rows] != list(range(1, 11)):
         raise ValueError("did not observe both arrivals and releases on the second display")
-    required = {"motion": 12, "layout": 21, "gutter": 7}
+    required = {"motion": 12, "layout": 21, "panels": 19, "widths": 19, "gutter": 7, "portrait": 16}
     if case in required and [row[0] for row in rows] != list(range(1, required[case] + 1)):
         raise ValueError(f"did not observe every {case} frame")
     bad = [row for row in rows if row[1]]

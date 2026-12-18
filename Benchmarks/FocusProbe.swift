@@ -1,9 +1,73 @@
 import AppKit
 import ScreenCaptureKit
 
+// The expected mask is one rectangle, independent of the marks drawn
+// across it. Move both axes through every phase of a 16-pixel cell.
+private struct Portrait {
+    let page: CGRect
+    var marks: [(rect: CGRect, color: Int)] = []
+
+    init(_ tick: Int) {
+        let phase = tick - 1
+        let x = 1510 + phase, y = 210 + phase * 7 % 16
+        let width = 750 + (phase % 3) * 32
+        page = CGRect(x: x, y: y, width: width, height: 1700)
+        func mark(_ left: Int, _ top: Int, _ w: Int, _ h: Int, _ color: Int = 0x4d4d4d) {
+            marks.append((CGRect(x: x + left, y: y + top, width: w, height: h), color))
+        }
+        // A one-pixel antialiased gray border is outside the paper.
+        mark(0, -1, width, 1, 0xa4a4a4)
+        let inset = 16 + phase % 3 * 4
+        let cols = phase % 4
+        if cols > 0 {
+            let tile = (width - inset * 2 - (cols - 1) * 4) / cols
+            for col in 0..<cols {
+                for top in stride(from: 440 + phase * 9, to: 1700, by: 338) {
+                    let left = inset + col * (tile + 4)
+                    mark(left, top, tile, min(334, 1700 - top))
+                    if top < 1500 { mark(left + 24, top + 32, 72, 120, 0xffffff) }
+                }
+            }
+        } else {
+            mark(52, 524, 180, 180)
+            mark(40, 900, width - 80, 104)
+        }
+        // A badge, a note straddling the edge and a pair of opposed
+        // callouts can interrupt either margin for more than 38 pixels.
+        mark(width - 68, 150, 36, 42)
+        mark(width - 14, 146, 146, 54)
+        mark(-128, 366, 168, 48)
+        if cols == 0 { mark(width - 144, 366, 264, 48) }
+        mark(width - 184, 1560, 316, 48, 0xf5a453)
+    }
+
+    func measure(_ check: (Int, Int, Int, Int) -> Void) {
+        let area = page.insetBy(dx: -144, dy: -40)
+        let width = Int(area.width)
+        var reference = [UInt8](repeating: 43, count: width * Int(area.height))
+        func inside(_ x: Int, _ y: Int) -> Bool {
+            x >= Int(page.minX) && x < Int(page.maxX) && y >= Int(page.minY) && y < Int(page.maxY)
+        }
+        for (rect, color) in [(page, 0xffffff)] + marks {
+            let shaded: UInt8 = color == 0xffffff ? 139 : (color == 0xf5a453 ? 87 : 42)
+            let raw = UInt8((color >> 8) & 255)
+            for y in Int(rect.minY)..<Int(rect.maxY) {
+                let start = (y - Int(area.minY)) * width - Int(area.minX)
+                for x in Int(rect.minX)..<Int(rect.maxX) {
+                    reference[start + x] = inside(x, y) ? shaded : raw
+                }
+            }
+        }
+        for (i, expected) in reference.enumerated() {
+            let x = Int(area.minX) + i % width, y = Int(area.minY) + i / width
+            check(x, y, Int(expected), inside(x, y) ? 6 : (expected == 43 ? 2 : 3))
+        }
+    }
+}
+
 // Exercise a single reproducible failure. Only diagnostic numbers leave this process.
 private enum Fixture: String {
-    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document, motion, layout, gutter, wake
+    case center, gray, top, bottom, meeting, meetingGray, meetingBlack, letters, document, motion, layout, panels, widths, gutter, portrait, wake
 
     // Two arrivals separated by darkness catch failures when rearming the
     // second display. Hold the dark panel still before the first arrival.
@@ -12,8 +76,18 @@ private enum Fixture: String {
     func showsPaper(_ tick: Int) -> Bool {
         switch self {
         case .wake: tick > 0 && Self.wakeSequence[tick - 1]
-        case .motion, .layout, .gutter: tick > 0
+        case .motion, .layout, .panels, .widths, .gutter, .portrait: tick > 0
         default: true
+        }
+    }
+
+    // Keep the original 21 layouts independently runnable. All probes
+    // emit tags starting at one so skipped frames are always detected.
+    func layoutNumber(_ tick: Int) -> Int {
+        switch self {
+        case .panels: tick + 21
+        case .widths: tick + 40
+        default: tick
         }
     }
 
@@ -25,12 +99,54 @@ private enum Fixture: String {
         }
     }
 
+    // Vary margins independently of height and the neighbouring pages.
+    // A narrow photo can sit on a page too short to prove long edges.
+    static func framedPhoto(_ tick: Int) -> (page: CGRect, photo: CGRect) {
+        switch tick {
+        case 41...59:
+            // Grow the photo while holding both margins fixed. The two
+            // ways of recognising a page must overlap across this range.
+            let width = 1280 + (tick - 41) * 32
+            let page = CGRect(x: 1920 - width / 2, y: 160, width: width, height: 1840)
+            return (page, page.insetBy(dx: 336, dy: 520))
+        case 27:
+            let page = CGRect(x: 1280, y: 810, width: 1280, height: 540)
+            return (page, page.insetBy(dx: 384, dy: 78))
+        case 28, 37, 38:
+            let page = CGRect(x: 1056, y: 160, width: 1728, height: 1840)
+            let margin: CGFloat = tick == 28 ? 384 : (tick == 37 ? 336 : 0)
+            return (page, page.insetBy(dx: margin, dy: 520))
+        case 29:
+            let page = CGRect(x: 1312, y: 330, width: 1216, height: 1500)
+            return (page, page.insetBy(dx: 64, dy: 350))
+        case 33:
+            let page = CGRect(x: 1328, y: 810, width: 1184, height: 540)
+            return (page, page.insetBy(dx: 352, dy: 78))
+        case 34:
+            let page = CGRect(x: 1320, y: 720, width: 1200, height: 720)
+            return (page, page.insetBy(dx: 384, dy: 168))
+        default:
+            let page = CGRect(x: 1552, y: 808, width: 736, height: 544)
+            return (page, page.insetBy(dx: 160, dy: 80))
+        }
+    }
+
+    static func participantWidth(_ tick: Int) -> Int {
+        switch tick {
+        case 23, 25, 26, 31, 39: 720
+        case 35, 36: 1280
+        default: 960
+        }
+    }
+
     var frameCount: Int? {
         switch self {
         case .wake: Self.wakeSequence.count
         case .motion: Self.insets.count * 2
         case .gutter: 7
         case .layout: 21
+        case .panels, .widths: 19
+        case .portrait: 16
         default: nil
         }
     }
@@ -89,7 +205,10 @@ private enum Fixture: String {
                 check(1530, 915 + 64 * i, visible ? 80 : 43, visible ? 5 : 2)
             }
         }
-        if self == .layout {
+        if self == .portrait {
+            Portrait(tick).measure(check)
+        } else if self == .layout || self == .panels || self == .widths {
+            let tick = self.layoutNumber(tick)
             // Keep independent panes separate even when their projections
             // overlap. A photo with margins is part of a single pane.
             switch tick {
@@ -115,9 +234,43 @@ private enum Fixture: String {
                 for y in 1842..<1845 {
                     for x in 96..<2688 { check(x, y, paper, tolerance) }
                 }
-            case 18:
-                for y in 810..<1350 {
-                    for x in 1440..<2400 { check(x, y, 166, 2) }
+            case 27...30, 33, 34, 37, 38, 41...59:
+                let (page, photo) = Self.framedPhoto(tick)
+                for y in Int(page.minY)..<Int(page.maxY) {
+                    for x in Int(page.minX)..<Int(page.maxX) {
+                        let inside = photo.contains(CGPoint(x: x, y: y))
+                        check(x, y, inside ? 42 : paper, tolerance)
+                    }
+                    check(Int(page.minX) - 1, y, 43, 2)
+                    check(Int(page.maxX), y, 43, 2)
+                }
+            case 24:
+                for y in 240..<1920 {
+                    for x in 1568..<2272 {
+                        let photo = (1648..<2192).contains(x) && (664..<1496).contains(y)
+                        check(x, y, photo ? 42 : paper, tolerance)
+                    }
+                    for x in [1424, 1567, 2272, 2415] { check(x, y, 43, 2) }
+                    for x in [1423, 2416] { check(x, y, paper, tolerance) }
+                }
+            case 18, 22, 23, 25, 26, 31, 32, 35, 36, 39, 40:
+                let half = tick == 18 ? 270 : 360
+                let width = Fixture.participantWidth(tick)
+                for y in (1080 - half)..<(1080 + half) {
+                    for x in (1920 - width / 2)..<(1920 + width / 2) { check(x, y, 166, 2) }
+                    // A full-height stripe may be a separate pane. Check
+                    // photograph coverage when paper encloses the stripe.
+                    if tick == 26 || tick == 31 {
+                        let photoWidth = tick == 31 ? 512 : 224
+                        for start in [1152 - photoWidth, 2688] {
+                            for x in start..<(start + photoWidth) {
+                                check(x, y, (784..<1376).contains(y) ? 42 : paper, tolerance)
+                            }
+                        }
+                    }
+                    if tick >= 25 {
+                        for x in [1919 - width / 2 - 40, 1920 + width / 2 + 40] { check(x, y, paper, tolerance) }
+                    }
                 }
                 check(1920, 400, paper, tolerance)
                 check(1920, 1500, paper, tolerance)
@@ -299,7 +452,16 @@ private final class Board: NSView {
         }
         if !fixture.showsPaper(tick) {
             fill(bounds, 0x282c35)
-        } else if fixture == .layout {
+        } else if fixture == .portrait {
+            fill(bounds, 0x282c35)
+            if tick.isMultiple(of: 2) {
+                fill(CGRect(x: 100, y: 120, width: 1200, height: 1600), 0xffffff)
+            }
+            let portrait = Portrait(tick)
+            fill(portrait.page, 0xffffff)
+            for mark in portrait.marks { fill(mark.rect, mark.color) }
+        } else if fixture == .layout || fixture == .panels || fixture == .widths {
+            let tick = fixture.layoutNumber(tick)
             let background = tick == 2 ? 0x5c5c5c : 0x282c35
             fill(bounds, background)
             switch tick {
@@ -339,11 +501,54 @@ private final class Board: NSView {
             case 16:
                 fill(CGRect(x: 96, y: 302, width: 2880, height: 1440), 0xffffff)
                 fill(CGRect(x: 96, y: 1842, width: 2592, height: 3), 0xffffff)
-            case 18:
-                for (x, y) in [(1440, 230), (1440, 1390), (440, 810), (2440, 810)] {
-                    fill(CGRect(x: x, y: y, width: 960, height: 540), 0xffffff)
+            case 27...30, 33, 34, 37, 38, 41...59:
+                let (page, photo) = Fixture.framedPhoto(tick)
+                if tick == 29 {
+                    for x in [64, 2880] {
+                        fill(CGRect(x: x, y: 330, width: 896, height: 1500), 0xffffff)
+                    }
+                } else if tick == 30 {
+                    fill(CGRect(x: 96, y: 80, width: 1024, height: 500), 0xffffff)
                 }
-                fill(CGRect(x: 1440, y: 810, width: 960, height: 540), 0xa6a6a6)
+                fill(page, 0xffffff)
+                fill(photo, 0x4d4d4d)
+            case 24:
+                // A separate page beyond the photograph must not cancel
+                // the inward-facing margin of the center document.
+                for x in [464, 2416] {
+                    fill(CGRect(x: x, y: 240, width: 960, height: 1680), 0xffffff)
+                }
+                fill(CGRect(x: 1568, y: 240, width: 704, height: 1680), 0xffffff)
+                fill(CGRect(x: 1648, y: 664, width: 544, height: 832), 0x4d4d4d)
+            case 18, 22, 23, 25, 26, 31, 32, 35, 36, 39, 40:
+                // Keep the gutter constant as the middle participant grows.
+                let half = tick == 18 ? 270 : 360
+                let width = Fixture.participantWidth(tick)
+                let left = 1920 - width / 2
+                let outer = tick == 18 ? 540 : 590
+                for y in [1040 - half - outer, 1120 + half] {
+                    // Wider slides can put white corners on every side
+                    // of the participant while still leaving a gutter.
+                    let topWidth = tick == 39 ? 1200 : width
+                    fill(CGRect(x: 1920 - topWidth / 2, y: y, width: topWidth, height: outer), 0xffffff)
+                    if tick == 40 {
+                        for x in [left - 1000, left + width + 40] {
+                            fill(CGRect(x: x, y: y, width: 960, height: outer), 0xffffff)
+                        }
+                    }
+                }
+                let slide = tick == 31 ? 1280 : ([32, 36].contains(tick) ? 384 : 960)
+                for x in [left - slide - 40, left + width + 40] {
+                    fill(CGRect(x: x, y: 1080 - half, width: slide, height: 2 * half), 0xffffff)
+                }
+                fill(CGRect(x: left, y: 1080 - half, width: width, height: 2 * half), 0xa6a6a6)
+                if tick == 25 || tick == 26 || tick == 31 {
+                    let inset = tick == 25 ? 0 : 64
+                    let photoWidth = tick == 31 ? 512 : 224
+                    for x in [1152 - photoWidth, 2688] {
+                        fill(CGRect(x: x, y: 720 + inset, width: photoWidth, height: 720 - 2 * inset), 0x4d4d4d)
+                    }
+                }
             case 19:
                 fill(CGRect(x: 1312, y: 330, width: 1216, height: 1500), 0xffffff)
                 fill(CGRect(x: 1568, y: 330, width: 704, height: 400), 0xa6a6a6)
