@@ -152,7 +152,7 @@ class ProbeVerdict(unittest.TestCase):
             else:
                 raise ProcessLookupError
 
-        with patch.object(qa, "trial_build"), patch.object(qa, "build"), \
+        with patch.object(qa, "focus_mode", return_value="optional"), patch.object(qa, "trial_build"), patch.object(qa, "build"), \
              patch.object(qa, "installed", return_value=("123", "old")), \
              patch.object(qa.subprocess, "run") as run, patch.object(qa.subprocess, "Popen") as spawn, \
              patch.object(qa.time, "sleep"), patch.object(qa.os, "kill", side_effect=send) as kill, \
@@ -209,27 +209,31 @@ class LoadVerdict(unittest.TestCase):
         self.rows = [[t, t / 200, 61, t / 4, 77, 123 + 2.25 * t]
                      for t in (i / 4 for i in range(80))]
 
-    @patch.object(qa, "supports_focus", return_value=True)
-    def test_default_and_saved_brightness(self, _supports_focus):
+    @patch.object(qa, "focus_mode", return_value="optional")
+    def test_default_and_saved_brightness(self, _mode):
         for settings, expected in [({}, 85), ({"strength": 60}, 40), ({"strength": 0}, 100),
                                    ({"strength": 78}, 30)]:
             with patch.object(qa.subprocess, "check_output", return_value=qa.plistlib.dumps(settings)):
                 self.assertEqual(qa.current_brightness(), expected)
 
-    @patch.object(qa, "supports_focus", return_value=True)
-    def test_numeric_preferences_and_trial_override(self, supports_focus):
+    @patch.object(qa, "focus_mode", return_value="optional")
+    def test_numeric_preferences_and_trial_override(self, mode):
         for strength, area, expected in [("60", "10", (40, 10)), ("0", "100", (100, 95)),
                                          ("bad", "x", (85, 10)), (70, 2, (30, 5))]:
             with patch.object(qa, "preferences", return_value={"strength": strength, "brightAreaPercent": area}):
                 self.assertEqual(qa.current_settings(), (*expected, True))
                 self.assertEqual(qa.current_settings(Path("trial/Kage.app")), (expected[0], 10, False))
 
-        supports_focus.return_value = False
+        mode.return_value = "always"
+        with patch.object(qa, "preferences", return_value={"focusEnabled": False}):
+            self.assertEqual(qa.current_settings(), (85, 10, True))
+            self.assertEqual(qa.current_settings(Path("trial/Kage.app")), (85, 5, True))
+        mode.return_value = "none"
         with patch.object(qa, "preferences", return_value={"focusEnabled": True}):
             self.assertEqual(qa.current_settings(), (85, 10, False))
 
-    @patch.object(qa, "supports_focus", return_value=True)
-    def test_performance_delta_requires_same_area_and_focus(self, _supports_focus):
+    @patch.object(qa, "focus_mode", return_value="optional")
+    def test_performance_delta_requires_same_area_and_focus(self, _mode):
         args = qa.argparse.Namespace(mode="perf", mixed=True, repeat=1)
         settings = {"strength": 60}
         with tempfile.TemporaryDirectory() as tmp, patch.object(qa, "OUT", Path(tmp)), \

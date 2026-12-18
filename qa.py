@@ -269,10 +269,15 @@ def preferences():
     return plistlib.loads(subprocess.check_output(["defaults", "export", "jp.shinaps.Kage", "-"]))
 
 
-def supports_focus(app):
+def focus_mode(app):
     # Comparison runs can still use the installed full-display-only build.
     with (app / "Contents/Info.plist").open("rb") as stream:
-        return int(plistlib.load(stream)["CFBundleVersion"]) >= 47
+        build_number = int(plistlib.load(stream)["CFBundleVersion"])
+        return "always" if build_number >= 150 else "optional" if build_number >= 47 else "none"
+
+
+def supports_focus(app):
+    return focus_mode(app) != "none"
 
 
 def current_settings(app=APP):
@@ -289,9 +294,12 @@ def current_settings(app=APP):
         return min(high, max(low, value))
 
     brightness = 100 - percent("strength", 15, 0, 70)
-    # Trial arguments pin the area and keep the full display uniform.
-    area = percent("brightAreaPercent", 10, 5, 95) if app == APP else 10
-    focus = app == APP and supports_focus(app) and bool(settings.get("focusEnabled", True))
+    mode = focus_mode(app)
+    # Only the focus trial can launch an automatic-only build.
+    if app != APP:
+        return brightness, 5 if mode == "always" else 10, mode == "always"
+    area = percent("brightAreaPercent", 10, 5, 95)
+    focus = mode == "always" or (mode == "optional" and bool(settings.get("focusEnabled", True)))
     return brightness, area, focus
 
 
@@ -347,6 +355,8 @@ def trial(*, baseline=False, brightness=40, focus_app=None, check=None):
     # Keep the installed bundle intact, even on a failed build or a bad frame.
     # A paused installation must not be restarted into an active session.
     app = None if baseline else (focus_app or trial_build())
+    if not baseline and not focus_app and focus_mode(app) == "always":
+        raise ValueError("uniform trial requires a build with a full-display mode")
     check = check or build("Load", ["Benchmarks/Load.swift"], True)
     original = installed(brightness=brightness)
     subprocess.run([check, "--check-only", original[0]], check=True)

@@ -36,7 +36,7 @@ import ScreenCaptureKit
             }
         }
 
-        func sample(_ config: SCStreamConfiguration, columns: [Int] = [100, 208, 240, 320], row: Int = 108) async throws -> [Int] {
+        func sample(_ config: SCStreamConfiguration, columns: [Int] = [100, 208, 240, 320], row: Int = 108, count: Int = 1) async throws -> [Int] {
             let shot = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config)
             guard let image = shot.imageBuffer, CVPixelBufferGetWidth(image) == config.width,
                   CVPixelBufferGetHeight(image) == config.height, CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
@@ -44,7 +44,9 @@ import ScreenCaptureKit
             defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
             guard let bytes = CVPixelBufferGetBaseAddress(image)?.assumingMemoryBound(to: UInt8.self)
             else { throw Failure.capture }
-            return columns.map { Int(bytes[row * CVPixelBufferGetBytesPerRow(image) + $0 * 4 + 1]) }
+            return (row..<(row + count)).flatMap { y in
+                columns.map { Int(bytes[y * CVPixelBufferGetBytesPerRow(image) + $0 * 4 + 1]) }
+            }
         }
     }
 
@@ -64,6 +66,103 @@ import ScreenCaptureKit
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false
+        if CommandLine.arguments.contains("--focus") {
+            config.width = 3840
+            config.height = 2160
+            let desk = desktops[0]
+            for screen in desktops {
+                screen.first.isHidden = true
+                screen.extra.isHidden = true
+                screen.panel.orderFrontRegardless()
+            }
+            try await Task.sleep(for: .milliseconds(550))
+            let baseline = try await desk.sample(config, columns: [100], row: 1080)[0]
+            guard (80...105).contains(baseline) else { throw Failure.capture }
+            func verify(_ pages: [Range<Int>]) async throws {
+                let positions = Array(0..<3840)
+                var settled = 0
+                for tick in 1...48 {
+                    try await Task.sleep(for: .milliseconds(tick == 1 ? 40 : 150))
+                    let line = try await desk.sample(config, columns: positions, row: 1080)
+                    let other = try await desktops[1].sample(config, columns: [100, 1920, 3700], row: 1080)
+                    guard other.allSatisfy({ abs($0 - baseline) <= 2 }) else { print("FAIL other",baseline,other); exit(1) }
+                    var clear = true
+                    for x in positions {
+                        if pages.contains(where: { $0.contains(x) }) {
+                            guard (120...145).contains(line[x]) else {
+                                print("FAIL uncovered or doubled", pages, tick, x, line[x])
+                                exit(1)
+                            }
+                        } else if abs(line[x] - baseline) > 2 { clear = false }
+                    }
+                    settled = clear ? settled + 1 : 0
+                    if settled >= 3 {
+                        print("PASS restored exterior", pages, tick)
+                        return
+                    }
+                }
+                print("FAIL exterior", pages)
+                exit(1)
+            }
+            func show(_ ranges: [Range<Int>], height: Int) {
+                for (i, view) in [desk.first, desk.extra].enumerated() {
+                    view.isHidden = i >= ranges.count
+                    if !view.isHidden {
+                        let r = ranges[i]
+                        view.frame = CGRect(x: r.lowerBound, y: 1080 - height / 2, width: r.count, height: height)
+                    }
+                }
+            }
+            // Each thumbnail alone is below 5%. The gap must remain
+            // legible even when their combined area starts the shade.
+            for left in [1249..<1784, 1249..<1785, 1249..<1784, 1257..<1792] {
+                let pair = [left, 2525..<3121]
+                show(pair, height: 590)
+                try await verify(pair)
+            }
+            // A horizontal scan through the center misses the new
+            // corner after a diagonal move. Sample its 8x8 footprint.
+            desk.first.setFrameOrigin(CGPoint(x: 1265, y: 793))
+            for tick in 1...8 {
+                try await Task.sleep(for: .milliseconds(35))
+                let corner = try await desk.sample(config, columns: Array(1792..<1800), row: 777, count: 8)
+                guard corner.allSatisfy({ (120...145).contains($0) }) else {
+                    print("FAIL diagonal", tick, corner)
+                    exit(1)
+                }
+            }
+            print("PASS diagonal corner")
+            show([], height: 0)
+            try await Task.sleep(for: .milliseconds(600))
+            for left in [1456, 1661, 1662, 1661, 1456] {
+                let page = [left..<3840]
+                show(page, height: 2024)
+                try await verify(page)
+            }
+            // A slide change against the physical right edge must
+            // never be mistaken for an expansion into the left pane.
+            // Use the same display's steady white as the reference.
+            // The two connected displays have different color profiles.
+            let paper = try await desk.sample(config, columns: [2560], row: 1080)[0]
+            guard (120...145).contains(paper) else { throw Failure.capture }
+            let photo = NSView(frame: CGRect(x: 0, y: 550, width: 2384, height: 920))
+            photo.wantsLayer = true
+            photo.layer?.backgroundColor = NSColor(srgbRed: 0.36, green: 0.36, blue: 0.36, alpha: 1).cgColor
+            desk.first.addSubview(photo)
+            for tick in 0..<44 {
+                if tick == 24 { photo.isHidden = true }
+                try await Task.sleep(for: .milliseconds(160))
+                let line = try await desk.sample(config, columns: [100, 1455, 1456, 2560, 3839], row: 1080)
+                let expected = tick < 24 ? baseline / 2 : paper
+                guard line.prefix(2).allSatisfy({ abs($0 - baseline) <= 2 }),
+                      line.suffix(3).allSatisfy({ abs($0 - expected) <= 3 }) else {
+                    print("FAIL changed on page turn", tick, line)
+                    exit(1)
+                }
+            }
+            print("PASS page turn against display edge")
+            return
+        }
         if CommandLine.arguments.contains("--edge") {
             // Cropping the capture to the strip changes backdrop sampling
             // and can hide the defect. Measure the full 4K composition.
