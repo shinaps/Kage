@@ -98,7 +98,11 @@ enum CoverageTests {
         let samples = footprint(PageMask.widthProof)
         // The negative step recovers the leading edge. Keep enough
         // positive reach to reject a meeting tile at the opposite edge.
-        precondition(samples.min()! < 0 && CGFloat(samples.max()!) * PageMask.cell.width >= 1280)
+        // Starting beyond the net reach lost the first 128 px of a photo.
+        precondition(samples.min()! <= -16)
+        precondition(PageMask.widthStart == CGFloat(samples.max()! + samples.min()!))
+        precondition(PageMask.widthEnd == CGFloat(-samples.min()!))
+        precondition((PageMask.widthStart + PageMask.widthEnd) * PageMask.cell.width > 1280)
         let extentInCells = samples.max()! - samples.min()!
         let distance = extentInCells - 1
         let rails = Set([0, distance])

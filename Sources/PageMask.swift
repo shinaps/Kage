@@ -68,6 +68,11 @@ enum PageMask {
     // balanced sweep can accept a clipped 1,150 px meeting tile
     // at the right edge. Keep at least 1,280 px on the long side.
     static let widthProof: [CGFloat] = [1, 2, 4, 8, -16, 32, 34]
+    // Allow the reverse step at the leading edge (81 - 16 = 65 cells)
+    // to recover photos touching the display. With 16 cells to the
+    // right, the first vote still spans more than a 1,280 px tile.
+    static let widthStart = widthProof.reduce(0, +)
+    static let widthEnd = widthProof.reduce(0) { $0 - min(0, $1) }
     static let photoTrim: [CGFloat] = [1, -2, 1]
     // Evidence for thin vertical paper margins has to persist along a
     // column. Isolated headings and controls are not enough to join tiles.
@@ -583,6 +588,15 @@ enum PageMask {
             var seed = paperGrid(dark)
             for x in widthProof { seed = shifted(seed, in: grid, x: x, y: 0) }
             seed.filters = [inverse]
+            // Clipping intermediate shadows can make short rows look
+            // continuous at a display edge. Reject those votes before
+            // projecting across a gap between stacked meeting tiles.
+            let supported = CALayer()
+            supported.frame = CGRect(x: widthStart * unit, y: 0,
+                                     width: max(0, grid.width - (widthStart + widthEnd) * unit),
+                                     height: grid.height)
+            supported.backgroundColor = NSColor.black.cgColor
+            seed.mask = supported
             for x in widthProof { seed = shifted(seed, in: grid, x: -x, y: 0) }
             // Recover a partial cell plus the resampling phase. Both
             // ends stay within the 40 px gap between meeting tiles.
